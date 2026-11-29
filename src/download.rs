@@ -223,6 +223,8 @@ pub struct Plan {
     pub use_reference: bool,
     /// Tên mọi file trong danh sách (để quét WinSxS một lần)
     pub wanted: HashSet<String>,
+    /// Thư viện offline (lệnh `library` dựng sẵn) — nếu có thì lấy file từ đây trước, khỏi mạng.
+    pub library: Option<crate::library::Library>,
 }
 
 /// Một việc: một tên file, tải cho một hoặc nhiều kiến trúc.
@@ -237,6 +239,7 @@ pub struct Job {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum Outcome {
     Downloaded,
+    FromLibrary,
     CopiedFromWinSxS,
     CopiedFromSystem,
     AlreadyPresent,
@@ -256,6 +259,7 @@ impl Outcome {
         matches!(
             self,
             Outcome::Downloaded
+                | Outcome::FromLibrary
                 | Outcome::CopiedFromWinSxS
                 | Outcome::CopiedFromSystem
                 | Outcome::AlreadyPresent
@@ -268,6 +272,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Outcome::Downloaded => "đã tải từ msdl",
+            Outcome::FromLibrary => "đã lấy từ thư viện offline (data)",
             Outcome::CopiedFromWinSxS => "đã chép từ kho WinSxS của máy",
             Outcome::CopiedFromSystem => "đã chép file trên máy (msdl không có)",
             Outcome::AlreadyPresent => "đã có sẵn trong thư mục lưu",
@@ -286,6 +291,7 @@ impl Outcome {
     fn code(self) -> &'static str {
         match self {
             Outcome::Downloaded => "downloaded",
+            Outcome::FromLibrary => "from_library",
             Outcome::CopiedFromWinSxS => "copied_winsxs",
             Outcome::CopiedFromSystem => "copied_system",
             Outcome::AlreadyPresent => "already_present",
@@ -429,6 +435,19 @@ fn process_job(app: &App, plan: &Plan, job: &Job) -> JobReport {
             arch: arch.name().into(),
             ..Default::default()
         };
+        // -1) Lấy từ thư viện offline (data/) nếu có — hoàn toàn không cần mạng.
+        if let Some(lib) = &plan.library {
+            match serve_from_library(plan, lib, job, arch, &base_row, &mut log) {
+                Ok(Some(r)) => {
+                    results.push(r);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = writeln!(log, "  ! [{}] lấy từ thư viện lỗi: {e:#}", arch.name());
+                }
+            }
+        }
         // 0) Tải theo PE header của file trên máy / trong WinSxS — không cần Winbindex.
         if plan.use_reference
             && let Some(t) = &plan.target
@@ -510,6 +529,63 @@ fn with_status(row: &Row, o: Outcome) -> (Outcome, Row) {
     let mut r = row.clone();
     r.status = o.code().into();
     (o, r)
+}
+
+/// Lấy file từ thư viện offline (data/) theo (tên, kiến trúc, build).
+fn serve_from_library(
+    plan: &Plan,
+    lib: &crate::library::Library,
+    job: &Job,
+    arch: Arch,
+    base_row: &Row,
+    log: &mut String,
+) -> Result<Option<(Outcome, Row)>> {
+    let name = &job.name;
+    // Tôn trọng --only-missing.
+    if plan.save.only_missing
+        && let Some(t) = &plan.target
+        && let Some(p) = t.local_file(name, arch, job.rel.as_deref())
+    {
+        let _ = writeln!(log, "  = [{}] đã có trên máy: {}", arch.name(), p.display());
+        let (o, mut r) = with_status(base_row, Outcome::SkippedPresentOnSystem);
+        r.path = p.display().to_string();
+        return Ok(Some((o, r)));
+    }
+    let Some((data, sha, version)) = crate::library::serve(lib, name, arch, plan.query.build)?
+    else {
+        return Ok(None);
+    };
+    let dest = single_dest(plan, name, arch, job.rel.as_deref());
+    let mut row = base_row.clone();
+    row.version = version.clone();
+    row.basis = "Library".into();
+    row.sha256 = sha.clone();
+    row.path = dest.display().to_string();
+    row.source = lib.dir.display().to_string();
+    let _ = writeln!(
+        log,
+        "  • [{}] {version} — lấy từ thư viện offline",
+        arch.name()
+    );
+    if plan.save.dry_run {
+        let _ = writeln!(log, "    {}", dest.display());
+        return Ok(Some(with_status_row(row, Outcome::DryRun)));
+    }
+    if !plan.save.force
+        && let Ok(existing) = fs::read(&dest)
+        && msdl::sha256_hex(&existing) == sha
+    {
+        let _ = writeln!(log, "    = đã có: {}", dest.display());
+        return Ok(Some(with_status_row(row, Outcome::AlreadyPresent)));
+    }
+    msdl::write_file(&dest, &data)?;
+    let _ = writeln!(
+        log,
+        "    ✓ {} ({} byte, SHA-256 khớp thư viện)",
+        dest.display(),
+        data.len()
+    );
+    Ok(Some(with_status_row(row, Outcome::FromLibrary)))
 }
 
 /// Tải theo PE header (kiểu symchk): dùng TimeDateStamp + SizeOfImage của file đang có trên máy,

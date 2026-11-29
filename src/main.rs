@@ -7,6 +7,7 @@
 mod build;
 mod download;
 mod install;
+mod library;
 mod list;
 mod msdl;
 mod offline;
@@ -97,6 +98,8 @@ enum Cmd {
     Install(InstallArgs),
     /// (Máy CÓ mạng) Đọc file kế hoạch offline rồi tải toàn bộ file về thư mục payload
     Fetch(FetchArgs),
+    /// Dựng thư viện offline: tải trước phiên bản các file cho nhiều build Windows vào thư mục data
+    Library(LibraryArgs),
 }
 
 #[derive(Args, Clone, Default)]
@@ -193,6 +196,9 @@ struct DlOpts {
     /// Thư mục payload đã tải từ máy có mạng (mặc định winbin-dl-payload cạnh file chạy)
     #[arg(long)]
     payload: Option<PathBuf>,
+    /// Dùng thư viện offline (thư mục data đã dựng bằng lệnh `library`) để lấy file, không cần mạng
+    #[arg(long)]
+    data: Option<PathBuf>,
 }
 
 impl DlOpts {
@@ -328,6 +334,31 @@ struct FetchArgs {
     jobs: usize,
 }
 
+#[derive(Args)]
+struct LibraryArgs {
+    /// Thư mục thư viện
+    #[arg(short, long, default_value = "data")]
+    out: PathBuf,
+    /// Danh sách build (major hoặc major.ubr), ngăn bằng dấu phẩy. Mặc định: Win10/11 đầy đủ
+    #[arg(long, value_delimiter = ',')]
+    builds: Vec<String>,
+    /// Đọc danh sách build từ file (mỗi dòng một build, chấp nhận 10.0.xxxxx)
+    #[arg(long)]
+    builds_file: Option<PathBuf>,
+    /// Kiến trúc (mặc định x64)
+    #[arg(short = 'a', long, value_enum, value_delimiter = ',')]
+    arch: Vec<Arch>,
+    /// File danh sách (mặc định update.txt)
+    #[arg(short = 'l', long)]
+    list: Option<PathBuf>,
+    /// Số luồng song song
+    #[arg(short = 'j', long = "jobs", default_value_t = 8)]
+    jobs: usize,
+    /// Chỉ liệt kê sẽ tải gì, không tải
+    #[arg(long)]
+    dry_run: bool,
+}
+
 pub struct App {
     pub http: Http,
     pub global: GlobalOpts,
@@ -365,6 +396,7 @@ fn main() -> ExitCode {
             Cmd::Rdpwrap(a) => cmd_rdpwrap(&app, a),
             Cmd::Install(a) => cmd_install(a),
             Cmd::Fetch(a) => cmd_fetch(&app, a),
+            Cmd::Library(a) => cmd_library(&app, a),
         }
     })();
     match result {
@@ -601,15 +633,25 @@ fn find_default_list() -> Option<PathBuf> {
     exe_dir.is_file().then_some(exe_dir)
 }
 
-fn make_plan(r: Resolved, dl: &DlOpts, jobs: &[Job]) -> Plan {
-    Plan {
+fn make_plan(r: Resolved, dl: &DlOpts, jobs: &[Job]) -> Result<Plan> {
+    let library = match &dl.data {
+        Some(dir) => {
+            let lib = library::Library::load(dir)
+                .with_context(|| format!("mở thư viện {}", dir.display()))?;
+            println!("Thư viện offline: {}", dir.display());
+            Some(lib)
+        }
+        None => None,
+    };
+    Ok(Plan {
         query: r.query,
         target: r.target,
         save: dl.save_opts(),
         use_winbindex: !dl.no_winbindex,
         use_reference: !dl.winbindex_first || dl.no_winbindex,
         wanted: jobs.iter().map(|j| j.name.clone()).collect(),
-    }
+        library,
+    })
 }
 
 fn plan_path(a: &DownloadArgs) -> PathBuf {
@@ -706,18 +748,20 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
         .iter()
         .map(|j| (j.name.clone(), j.rel.clone(), j.archs.clone()))
         .collect();
-    let plan = make_plan(r, &a.dl, &jobs);
+    let plan = make_plan(r, &a.dl, &jobs)?;
 
+    // Có thư viện offline (--data) thì tải thẳng từ đó, bỏ qua tự phát hiện mất mạng.
     // Tự phát hiện mất mạng → xuất file kế hoạch thay vì tải.
-    let offline = a.dl.offline
-        || (!a.dl.online && {
-            println!("Kiểm tra kết nối tới {}…", app.global.symbol_server);
-            let ok = app.http.reachable(&app.global.symbol_server);
-            if !ok {
-                println!("  → Không có mạng. Sẽ xuất file kế hoạch để chạy trên máy có mạng.");
-            }
-            !ok
-        });
+    let offline = a.dl.data.is_none()
+        && (a.dl.offline
+            || (!a.dl.online && {
+                println!("Kiểm tra kết nối tới {}…", app.global.symbol_server);
+                let ok = app.http.reachable(&app.global.symbol_server);
+                if !ok {
+                    println!("  → Không có mạng. Sẽ xuất file kế hoạch để chạy trên máy có mạng.");
+                }
+                !ok
+            }));
     if offline {
         let write_to =
             a.dl.plan
@@ -788,6 +832,73 @@ fn cmd_fetch(app: &App, a: FetchArgs) -> Result<bool> {
     let plan = offline::Plan::parse(&text)?;
     let out = a.out.unwrap_or_else(|| PathBuf::from(offline::PAYLOAD_DIR));
     offline::fetch(app, &plan, &out, a.jobs)
+}
+
+fn parse_builds(a: &LibraryArgs) -> Result<Vec<Build>> {
+    let mut specs: Vec<String> = a.builds.clone();
+    if let Some(f) = &a.builds_file {
+        let text =
+            fs::read_to_string(f).with_context(|| format!("không đọc được {}", f.display()))?;
+        specs.extend(
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                .filter(|l| !l.is_empty()),
+        );
+    }
+    let mut builds = Vec::new();
+    if specs.is_empty() {
+        builds.extend(library::DEFAULT_BUILDS.iter().map(|m| Build::new(*m, None)));
+    } else {
+        for s in specs {
+            builds.push(s.parse::<Build>()?);
+        }
+    }
+    // Bỏ trùng, giữ thứ tự tăng dần.
+    builds.sort();
+    builds.dedup();
+    Ok(builds)
+}
+
+fn cmd_library(app: &App, a: LibraryArgs) -> Result<bool> {
+    let builds = parse_builds(&a)?;
+    let archs = if a.arch.is_empty() {
+        vec![Arch::X64]
+    } else {
+        a.arch.clone()
+    };
+    let list = a
+        .list
+        .clone()
+        .unwrap_or_else(|| find_default_list().unwrap_or_else(|| PathBuf::from(DEFAULT_LIST)));
+    let (items, invalid) = list::read(&list)?;
+    for l in &invalid {
+        println!("  ! bỏ qua dòng: {l:?}");
+    }
+    if items.is_empty() {
+        bail!("danh sách file trống ({})", list.display());
+    }
+    println!(
+        "Danh sách: {} ({} file)\nBuild ({}): {}",
+        list.display(),
+        items.len(),
+        builds.len(),
+        builds
+            .iter()
+            .map(|b| library::build_label(b.major))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let files: Vec<(String, Option<PathBuf>)> =
+        items.into_iter().map(|it| (it.name, it.rel)).collect();
+    let opts = library::BuildOpts {
+        out: a.out.clone(),
+        builds,
+        archs,
+        files,
+        jobs: a.jobs,
+        dry_run: a.dry_run,
+    };
+    library::build(app, &opts)
 }
 
 fn cmd_resume(_app: &App, a: &DownloadArgs, plan_file: &Path, payload: &Path) -> Result<bool> {
@@ -980,7 +1091,7 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
             },
         })
         .collect();
-    let plan = make_plan(r, &a.dl, &jobs);
+    let plan = make_plan(r, &a.dl, &jobs)?;
     download::run(app, &plan, jobs, a.dl.jobs)
 }
 

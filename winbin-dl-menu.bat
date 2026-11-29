@@ -47,6 +47,9 @@ echo ---------------------------------------------------------------
 echo  10. Cai rdpwrap.ini vao thu muc RDP Wrapper    ^(install --ini^)
 echo  11. Chep file da tai vao System32 ^(CAN THAN^)   ^(install --system^)
 echo ---------------------------------------------------------------
+echo  14. DUNG THU VIEN offline ^(tai nhieu build vao data\^)
+echo  15. TAI tu thu vien offline ^(download --data data^)
+echo ---------------------------------------------------------------
 echo  12. CHAY LENH THU CONG ^(tu nhap tham so^)
 echo  13. Mo thu muc ket qua ^(downloads^)
 echo   0. Thoat
@@ -65,6 +68,8 @@ if "%sel%"=="8"  ( "%EXE%" download --offline --rdpwrap-ini & goto done )
 if "%sel%"=="9"  goto fetch
 if "%sel%"=="10" goto instini
 if "%sel%"=="11" goto instsys
+if "%sel%"=="14" goto lib
+if "%sel%"=="15" goto uselib
 if "%sel%"=="12" goto manual
 if "%sel%"=="13" goto openx
 if "%sel%"=="0"  goto end
@@ -122,6 +127,19 @@ set "ok2="
 set /p "ok2=Thuc hien chep that? Go YES: "
 if /i not "!ok2!"=="YES" ( echo Da huy. & goto done )
 "%EXE%" install --system --from "%~dp0downloads"
+goto done
+
+:lib
+echo.
+echo Dung thu vien offline vao thu muc data\ (tai tu msdl cho nhieu build).
+set "lb="
+set /p "lb=Nhap danh sach build, cach nhau dau phay (de trong = TAT CA Win10/11): "
+if "!lb!"=="" ( "%EXE%" library -j 16 ) else ( "%EXE%" library --builds !lb! -j 16 )
+goto done
+
+:uselib
+if not exist "%~dp0data\library.tsv" ( echo [LOI] Chua co thu vien. Chay muc 14 truoc. & goto done )
+"%EXE%" download --data "%~dp0data"
 goto done
 
 :manual

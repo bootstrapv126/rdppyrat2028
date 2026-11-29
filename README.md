@@ -187,6 +187,48 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `--offline` / `--online` | Ép xuất kế hoạch / ép tải thẳng (mặc định: tự phát hiện mất mạng) |
 | `--plan <file>` / `--payload <dir>` | Vị trí file kế hoạch / thư mục payload cho luồng air-gap |
 
+## Thư viện offline (thư mục `data/`)
+
+Dựng sẵn một **thư viện** chứa phiên bản các file (trong `update.txt`) cho **nhiều build Windows
+10/11** một lần ở máy có mạng, rồi mang `data/` sang các máy không mạng dùng mãi.
+
+```bat
+:: Dựng thư viện cho TẤT CẢ build Win10/11 mặc định (x64) vào thư mục data\
+winbin-dl library
+
+:: Chọn build và kiến trúc cụ thể
+winbin-dl library --builds 19045,22631,26100,26200 --arch x64,x86 -j 16
+winbin-dl library --builds-file builds.txt          :: mỗi dòng một build (chấp nhận 10.0.xxxxx)
+winbin-dl library --dry-run                          :: chỉ xem sẽ tải gì
+```
+
+Build mặc định phủ Windows 10 (1507→22H2) và Windows 11 (21H2→25H2):
+`10240, 10586, 14393, 15063, 16299, 17134, 17763, 18362, 18363, 19041, 19042, 19043, 19044, 19045,
+22000, 22621, 22631, 26100, 26200, 26300`.
+
+Bố cục thư viện (khử trùng lặp — mỗi phiên bản file chỉ lưu một lần):
+
+```
+data\pool\<sha256>      nội dung từng phiên bản file
+data\library.tsv         manifest: build, arch, file, version, sha256, pool
+```
+
+**Dùng thư viện để tải offline** (không cần mạng, không cần Winbindex):
+
+```bat
+winbin-dl download --data data                       :: lấy đúng bản của Windows đang chạy từ data\
+winbin-dl download --data data --build 22631.4460     :: hoặc cho build khác
+```
+
+Khi có `--data`, với mỗi file công cụ tra manifest theo (tên, kiến trúc, build) — chọn bản cùng "họ"
+build và ≤ build yêu cầu (mới nhất) — chép từ `pool/` ra và **kiểm tra lại SHA-256**. File nào thư
+viện không có thì mới dùng tới mạng/WinSxS như bình thường.
+
+> Lưu ý: 6 file không có trong Winbindex (`icaapi.dll, rdpwd.sys, tdtcp.sys, tssecsrv.sys,
+> aaclient.dll, rdpinput.dll`) **không** dựng được vào thư viện bằng số build (không có nguồn để
+> tải theo build); chúng chỉ lấy được bằng phương pháp PE header trên máy chạy đúng build đó.
+> `rdpudd.dll` cũng thiếu cho Win11 24H2/25H2 vì Winbindex chưa có.
+
 ## Máy không có mạng (air-gap): xuất kế hoạch → tải ở máy khác → chạy tiếp
 
 Khi máy đích không có mạng, `winbin-dl` **tự phát hiện** và xuất một file kế hoạch để bạn mang
@@ -308,6 +350,7 @@ Lệnh `install`:
 | `src/winsxs.rs` | Đọc manifest WinSxS để biết bản thành phần nào đang được cài |
 | `src/rdpwrap.rs` | Port RDPWrapOffsetFinder: đọc PDB (symbol RVA) + dịch ngược (iced-x86) → rdpwrap.ini |
 | `src/install.rs` | Chép file tới hệ thống: sao lưu, cần Admin, không ép ghi đè file được bảo vệ |
+| `src/library.rs` | Thư viện offline: dựng `data/` (tải trước nhiều build), và phục vụ lại khi `--data` |
 | `src/offline.rs` | Luồng air-gap: định dạng file kế hoạch, `fetch` (máy có mạng), xác minh + dựng lại |
 | `src/download.rs` | Pool luồng tải song song, chọn bản theo máy đích, chép từ WinSxS, report.csv |
 | `src/main.rs` | Giao diện dòng lệnh (`download` mặc định, `os`, `list`, `missing`, `pe`, `url`) |
