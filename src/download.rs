@@ -1,6 +1,10 @@
 //! Luồng tải nhiều file song song, chọn đúng bản theo hệ điều hành đang chạy.
 //!
 //! Thứ tự chọn bản file cho mỗi (tên file, kiến trúc) khi biết máy đích (`Target`):
+//!   0. "Tải theo PE header" (kiểu symchk, KHÔNG cần dữ liệu Winbindex): lấy TimeDateStamp +
+//!      SizeOfImage từ file đang có trên máy, hoặc từ bản của thành phần đang cài trong WinSxS,
+//!      rồi tải bản gốc của Microsoft từ msdl. Đây là đúng bản của Windows đang chạy và cũng
+//!      dùng được cho các file Winbindex không lập chỉ mục (vd. rdpwd.sys, tdtcp.sys).
 //!   1. File cùng tên đang có trong System32/SysWOW64/drivers → lấy đúng bản có SHA-256 đó.
 //!   2. Manifest WinSxS đang cài → đúng bản thuộc thành phần đang cài trên máy.
 //!   3. Theo build + UBR (vd. 19045.3803): bản trong đúng KB, hoặc bản gần nhất trước đó.
@@ -8,10 +12,11 @@
 //! Nếu bản cần lấy còn nguyên trong kho WinSxS của máy thì sao chép (kiểm tra SHA-256),
 //! không cần tải từ Internet.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -20,10 +25,11 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::App;
+use crate::build::Build;
 use crate::msdl;
 use crate::pe;
 use crate::winbindex::{self, Arch, Basis, Entry, Index, Query, Selected};
-use crate::winsxs::{Manifests, assembly_version};
+use crate::winsxs::{Manifests, assembly_version, identity};
 
 /// Tùy chọn lưu file (lấy từ dòng lệnh).
 #[derive(Clone, Debug)]
@@ -41,6 +47,8 @@ pub struct Target {
     pub system_root: PathBuf,
     pub is_64bit: bool,
     pub manifests: Option<Manifests>,
+    /// tên file → các thư mục thành phần trong WinSxS có chứa file đó (quét một lần, khi cần)
+    payloads: OnceLock<HashMap<String, Vec<String>>>,
 }
 
 impl Target {
@@ -65,7 +73,13 @@ impl Target {
             system_root,
             is_64bit,
             manifests,
+            payloads: OnceLock::new(),
         }
+    }
+
+    /// Đổi `System32\...` → `SysWOW64\...` cho bản 32-bit trên Windows 64-bit.
+    pub fn map_rel(&self, rel: &Path, arch: Arch) -> PathBuf {
+        map_rel(rel, arch, self.is_64bit)
     }
 
     /// Thư mục hệ thống của một kiến trúc: DLL 32-bit trên Windows 64-bit nằm ở SysWOW64.
@@ -96,13 +110,105 @@ impl Target {
         vec![sys.clone(), sys.join("drivers"), self.system_root.clone()]
     }
 
-    /// File cùng tên đang có trên máy (không phân biệt hoa/thường).
-    pub fn local_file(&self, name: &str, arch: Arch) -> Option<PathBuf> {
-        self.search_dirs(arch)
+    /// File cùng tên đang có trên máy: đường dẫn trong danh sách trước, rồi các thư mục hệ thống.
+    pub fn local_file(&self, name: &str, arch: Arch, rel: Option<&Path>) -> Option<PathBuf> {
+        rel.map(|r| self.system_root.join(self.map_rel(r, arch)))
             .into_iter()
+            .chain(self.search_dirs(arch))
             .map(|d| d.join(name))
             .find(|p| p.is_file())
     }
+
+    /// Các bản file nằm trong kho WinSxS cho một kiến trúc, tốt nhất trước:
+    /// thành phần đang cài (có manifest) → version không mới hơn build đang chạy → version cao nhất.
+    pub fn winsxs_copies(
+        &self,
+        name: &str,
+        arch: Arch,
+        os_build: Option<Build>,
+        wanted: &HashSet<String>,
+    ) -> Vec<(PathBuf, String)> {
+        let map = self
+            .payloads
+            .get_or_init(|| scan_winsxs(&self.system_root.join("WinSxS"), wanted));
+        let prefixes: &[&str] = match arch {
+            Arch::X64 => &["amd64_"],
+            Arch::Arm64 => &["arm64_"],
+            Arch::Arm => &["arm_"],
+            Arch::X86 if self.is_64bit => &["wow64_", "x86_"],
+            Arch::X86 => &["x86_"],
+        };
+        let ubr = os_build.and_then(|b| b.ubr);
+        let mut v: Vec<(bool, bool, Vec<u32>, String)> = map
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|d| prefixes.iter().any(|p| d.starts_with(p)))
+            .map(|d| {
+                let ver = assembly_version(d).unwrap_or_default();
+                let installed = self.manifests.as_ref().is_some_and(|m| m.contains(d));
+                let not_newer = match (ubr, ver.last()) {
+                    (Some(u), Some(&last)) => last <= u,
+                    _ => true,
+                };
+                (installed, not_newer, ver, d.clone())
+            })
+            .collect();
+        v.sort_by(|a, b| (b.0, b.1, &b.2).cmp(&(a.0, a.1, &a.2)));
+        v.into_iter()
+            .map(|(_, _, ver, d)| {
+                let ver = ver.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+                (self.system_root.join("WinSxS").join(&d).join(name), ver)
+            })
+            .collect()
+    }
+}
+
+pub fn map_rel(rel: &Path, arch: Arch, is_64bit: bool) -> PathBuf {
+    let mut comps = rel.components();
+    match comps.next() {
+        Some(first)
+            if arch == Arch::X86
+                && is_64bit
+                && first
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("system32") =>
+        {
+            Path::new("SysWOW64").join(comps.as_path())
+        }
+        _ => rel.to_path_buf(),
+    }
+}
+
+/// Quét `WinSxS\<thành phần>\` một lần để tìm các file cần (bỏ qua thư mục delta f\ r\).
+fn scan_winsxs(winsxs: &Path, wanted: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let started = Instant::now();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(rd) = fs::read_dir(winsxs) else {
+        return map;
+    };
+    let mut dirs = 0usize;
+    for ent in rd.flatten() {
+        let dname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        if identity(&dname).is_none() || !ent.path().is_dir() {
+            continue;
+        }
+        dirs += 1;
+        if let Ok(files) = fs::read_dir(ent.path()) {
+            for f in files.flatten() {
+                let fname = f.file_name().to_string_lossy().to_ascii_lowercase();
+                if wanted.contains(&fname) {
+                    map.entry(fname).or_default().push(dname.clone());
+                }
+            }
+        }
+    }
+    eprintln!(
+        "  (đã quét {dirs} thư mục thành phần WinSxS trong {:.1} giây)",
+        started.elapsed().as_secs_f64()
+    );
+    map
 }
 
 /// Cấu hình dùng chung (chỉ đọc) cho mọi luồng.
@@ -111,12 +217,20 @@ pub struct Plan {
     pub query: Query,
     pub target: Option<Target>,
     pub save: SaveOpts,
+    /// Cho phép dùng dữ liệu Winbindex (tắt bằng --no-winbindex)
+    pub use_winbindex: bool,
+    /// Tải theo PE header của file trên máy/WinSxS trước (tắt bằng --winbindex-first)
+    pub use_reference: bool,
+    /// Tên mọi file trong danh sách (để quét WinSxS một lần)
+    pub wanted: HashSet<String>,
 }
 
 /// Một việc: một tên file, tải cho một hoặc nhiều kiến trúc.
 #[derive(Clone, Debug)]
 pub struct Job {
     pub name: String,
+    /// Thư mục tương đối trong danh sách, vd. `System32/drivers`
+    pub rel: Option<PathBuf>,
     pub archs: Vec<Arch>,
 }
 
@@ -124,12 +238,14 @@ pub struct Job {
 pub enum Outcome {
     Downloaded,
     CopiedFromWinSxS,
+    CopiedFromSystem,
     AlreadyPresent,
     SkippedPresentOnSystem,
     NoSuchArch,
     DryRun,
     NotInWinbindex,
     NoMatchingVersion,
+    NotFoundOnSystem,
     NoDownloadInfo,
     NotOnServer,
     Failed,
@@ -141,6 +257,7 @@ impl Outcome {
             self,
             Outcome::Downloaded
                 | Outcome::CopiedFromWinSxS
+                | Outcome::CopiedFromSystem
                 | Outcome::AlreadyPresent
                 | Outcome::SkippedPresentOnSystem
                 | Outcome::NoSuchArch
@@ -152,12 +269,14 @@ impl Outcome {
         match self {
             Outcome::Downloaded => "đã tải từ msdl",
             Outcome::CopiedFromWinSxS => "đã chép từ kho WinSxS của máy",
+            Outcome::CopiedFromSystem => "đã chép file trên máy (msdl không có)",
             Outcome::AlreadyPresent => "đã có sẵn trong thư mục lưu",
             Outcome::SkippedPresentOnSystem => "bỏ qua: đã có trên máy (--only-missing)",
             Outcome::NoSuchArch => "không có bản cho kiến trúc này (bình thường)",
             Outcome::DryRun => "chỉ in URL (--dry-run)",
-            Outcome::NotInWinbindex => "không có trong Winbindex",
+            Outcome::NotInWinbindex => "không tìm được (không có trong Winbindex)",
             Outcome::NoMatchingVersion => "không có bản khớp build/phiên bản",
+            Outcome::NotFoundOnSystem => "không có trên máy/WinSxS (đã tắt Winbindex)",
             Outcome::NoDownloadInfo => "Winbindex thiếu TimeDateStamp/SizeOfImage",
             Outcome::NotOnServer => "msdl không có file (404)",
             Outcome::Failed => "lỗi",
@@ -168,12 +287,14 @@ impl Outcome {
         match self {
             Outcome::Downloaded => "downloaded",
             Outcome::CopiedFromWinSxS => "copied_winsxs",
+            Outcome::CopiedFromSystem => "copied_system",
             Outcome::AlreadyPresent => "already_present",
             Outcome::SkippedPresentOnSystem => "skipped_present",
             Outcome::NoSuchArch => "no_such_arch",
             Outcome::DryRun => "dry_run",
             Outcome::NotInWinbindex => "not_in_winbindex",
             Outcome::NoMatchingVersion => "no_matching_version",
+            Outcome::NotFoundOnSystem => "not_found_on_system",
             Outcome::NoDownloadInfo => "no_download_info",
             Outcome::NotOnServer => "not_on_server",
             Outcome::Failed => "failed",
@@ -308,6 +429,31 @@ fn process_job(app: &App, plan: &Plan, job: &Job) -> JobReport {
             arch: arch.name().into(),
             ..Default::default()
         };
+        // 0) Tải theo PE header của file trên máy / trong WinSxS — không cần Winbindex.
+        if plan.use_reference
+            && let Some(t) = &plan.target
+        {
+            match try_reference(app, plan, t, job, arch, &base_row, &mut log) {
+                Ok(Some(r)) => {
+                    results.push(r);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = writeln!(log, "  ! [{}] tải theo PE header lỗi: {e:#}", arch.name());
+                }
+            }
+        }
+        if !plan.use_winbindex {
+            let _ = writeln!(
+                log,
+                "  - [{}] không tìm thấy file trên máy hay trong WinSxS (đã tắt Winbindex)",
+                arch.name()
+            );
+            results.push(with_status(&base_row, Outcome::NotFoundOnSystem));
+            continue;
+        }
+
         let index = match indexes.get(arch.dataset()) {
             Some(i) => i.as_ref(),
             None => match app.winbindex().load(&job.name, arch) {
@@ -324,15 +470,28 @@ fn process_job(app: &App, plan: &Plan, job: &Job) -> JobReport {
             },
         };
         let Some(index) = index else {
+            let where_ = if plan.target.is_some() && plan.use_reference {
+                " và không tìm thấy trên máy / trong WinSxS (file không có trong bản Windows này?)"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 log,
-                "  - [{}] Winbindex không có dữ liệu cho file này",
+                "  - [{}] Winbindex không có dữ liệu cho file này{where_}",
                 arch.name()
             );
             results.push(with_status(&base_row, Outcome::NotInWinbindex));
             continue;
         };
-        match process_arch(app, plan, index, arch, &base_row, &mut log) {
+        match process_arch(
+            app,
+            plan,
+            index,
+            arch,
+            job.rel.as_deref(),
+            &base_row,
+            &mut log,
+        ) {
             Ok(mut r) => results.append(&mut r),
             Err(e) => {
                 let _ = writeln!(log, "  ✗ [{}] {e:#}", arch.name());
@@ -351,6 +510,144 @@ fn with_status(row: &Row, o: Outcome) -> (Outcome, Row) {
     let mut r = row.clone();
     r.status = o.code().into();
     (o, r)
+}
+
+/// Tải theo PE header (kiểu symchk): dùng TimeDateStamp + SizeOfImage của file đang có trên máy,
+/// hoặc của bản thuộc thành phần đang cài trong WinSxS, để tải bản gốc từ msdl.
+/// `Ok(None)` = không tìm được file tham chiếu (hoặc msdl không có) → thử tiếp bằng Winbindex.
+fn try_reference(
+    app: &App,
+    plan: &Plan,
+    t: &Target,
+    job: &Job,
+    arch: Arch,
+    base_row: &Row,
+    log: &mut String,
+) -> Result<Option<(Outcome, Row)>> {
+    let name = &job.name;
+    let local = t.local_file(name, arch, job.rel.as_deref());
+    if plan.save.only_missing
+        && let Some(p) = &local
+    {
+        let _ = writeln!(log, "  = [{}] đã có trên máy: {}", arch.name(), p.display());
+        let (o, mut r) = with_status(base_row, Outcome::SkippedPresentOnSystem);
+        r.path = p.display().to_string();
+        return Ok(Some((o, r)));
+    }
+
+    let mut refs: Vec<(PathBuf, bool, Option<String>)> = Vec::new(); // (đường dẫn, là WinSxS?, version)
+    if let Some(p) = local {
+        refs.push((p, false, None));
+    }
+    for (p, ver) in t.winsxs_copies(name, arch, plan.query.build, &plan.wanted) {
+        refs.push((p, true, Some(ver)));
+    }
+
+    let server = &app.global.symbol_server;
+    for (src, from_winsxs, sxs_ver) in refs {
+        let Ok(bytes) = fs::read(&src) else { continue };
+        let Ok(info) = pe::parse(&bytes) else {
+            continue;
+        };
+        if info.arch() != Some(arch) {
+            continue;
+        }
+        let src_sha = msdl::sha256_hex(&bytes);
+        let url = msdl::binary_url(server, name, info.timestamp, info.size_of_image);
+        let kind = if from_winsxs {
+            "bản trong WinSxS"
+        } else {
+            "file trên máy"
+        };
+        let version = info.file_version.clone().or(sxs_ver).unwrap_or_default();
+        let _ = writeln!(
+            log,
+            "  • [{}] {} — theo PE header của {kind}: {}",
+            arch.name(),
+            if version.is_empty() { "?" } else { &version },
+            src.display()
+        );
+
+        let dest = single_dest(plan, name, arch, job.rel.as_deref());
+        let mut row = base_row.clone();
+        row.version = version;
+        row.basis = if from_winsxs {
+            "WinSxSPeHeader"
+        } else {
+            "LocalPeHeader"
+        }
+        .into();
+        row.path = dest.display().to_string();
+        row.source = url.clone();
+
+        if plan.save.dry_run {
+            let _ = writeln!(log, "    {url}");
+            row.sha256 = src_sha;
+            return Ok(Some(with_status_row(row, Outcome::DryRun)));
+        }
+        if !plan.save.force
+            && let Ok(existing) = fs::read(&dest)
+            && let Ok(ei) = pe::parse(&existing)
+            && (ei.timestamp, ei.size_of_image) == (info.timestamp, info.size_of_image)
+            && msdl::sha256_hex(&existing) == src_sha
+        {
+            let _ = writeln!(log, "    = đã có: {}", dest.display());
+            row.sha256 = src_sha;
+            return Ok(Some(with_status_row(row, Outcome::AlreadyPresent)));
+        }
+
+        match app.http.get(&url)? {
+            Some(data) => {
+                let got = pe::parse(&data)
+                    .ok()
+                    .map(|g| (g.timestamp, g.size_of_image));
+                if got != Some((info.timestamp, info.size_of_image)) {
+                    anyhow::bail!("file tải về từ {url} không khớp TimeDateStamp/SizeOfImage");
+                }
+                msdl::write_file(&dest, &data)?;
+                let sha = msdl::sha256_hex(&data);
+                let note = if sha == src_sha {
+                    format!("giống hệt {kind}")
+                } else {
+                    format!(
+                        "KHÁC {kind} → file đó đã bị sửa/hỏng; bản vừa tải là bản gốc của Microsoft"
+                    )
+                };
+                let _ = writeln!(
+                    log,
+                    "    ✓ {} ({} byte, {note})\n      ← {url}",
+                    dest.display(),
+                    data.len()
+                );
+                row.sha256 = sha;
+                if plan.save.pdb {
+                    download_pdb_for(app, &data, dest.parent().unwrap_or(&plan.save.out), log);
+                }
+                return Ok(Some(with_status_row(row, Outcome::Downloaded)));
+            }
+            None => {
+                let _ = writeln!(log, "    - msdl không có bản này (404): {url}");
+                if !plan.use_winbindex {
+                    msdl::write_file(&dest, &bytes)?;
+                    let _ = writeln!(
+                        log,
+                        "    ✓ đã chép {kind} (chưa đối chiếu được với bản gốc): {}",
+                        dest.display()
+                    );
+                    row.sha256 = src_sha;
+                    row.source = src.display().to_string();
+                    let o = if from_winsxs {
+                        Outcome::CopiedFromWinSxS
+                    } else {
+                        Outcome::CopiedFromSystem
+                    };
+                    return Ok(Some(with_status_row(row, o)));
+                }
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Chọn (các) bản file cho một kiến trúc.
@@ -402,6 +699,7 @@ fn process_arch(
     plan: &Plan,
     index: &Index,
     arch: Arch,
+    rel: Option<&Path>,
     base_row: &Row,
     log: &mut String,
 ) -> Result<Vec<(Outcome, Row)>> {
@@ -421,7 +719,10 @@ fn process_arch(
     }
 
     // File cùng tên đang có trên máy?
-    let local = plan.target.as_ref().and_then(|t| t.local_file(name, arch));
+    let local = plan
+        .target
+        .as_ref()
+        .and_then(|t| t.local_file(name, arch, rel));
     if plan.save.only_missing
         && let Some(p) = &local
     {
@@ -479,7 +780,7 @@ fn process_arch(
         row.release = release;
         row.sha256 = e.sha256.clone();
 
-        let dest = dest_path(plan, name, arch, e, single);
+        let dest = dest_path(plan, name, arch, rel, e, single);
         row.path = dest.display().to_string();
         let o = save_entry(app, plan, name, e, &dest, &mut row, log)?;
         row.status = o.code().into();
@@ -493,16 +794,31 @@ fn process_arch(
     Ok(results)
 }
 
-fn dest_path(plan: &Plan, name: &str, arch: Arch, e: &Entry, single: bool) -> PathBuf {
+/// Thư mục lưu cho một file đơn: theo đường dẫn trong danh sách, hoặc theo vị trí hệ thống.
+fn single_dest(plan: &Plan, name: &str, arch: Arch, rel: Option<&Path>) -> PathBuf {
     let out = &plan.save.out;
-    if plan.save.flat && single {
+    if plan.save.flat {
         return out.join(name);
     }
+    let is_64bit = plan.target.as_ref().is_none_or(|t| t.is_64bit);
+    match (rel, &plan.target) {
+        (Some(r), _) => out.join(map_rel(r, arch, is_64bit)).join(name),
+        (None, Some(t)) => out.join(t.rel_dir(name, arch)).join(name),
+        (None, None) => out.join(arch.name()).join(name),
+    }
+}
+
+fn dest_path(
+    plan: &Plan,
+    name: &str,
+    arch: Arch,
+    rel: Option<&Path>,
+    e: &Entry,
+    single: bool,
+) -> PathBuf {
+    let out = &plan.save.out;
     if single {
-        return match &plan.target {
-            Some(t) => out.join(t.rel_dir(name, arch)).join(name),
-            None => out.join(arch.name()).join(name),
-        };
+        return single_dest(plan, name, arch, rel);
     }
     let ver = e.file_version().unwrap_or(&e.sha256[..8]);
     out.join(arch.name())

@@ -533,6 +533,8 @@ pub fn select_installed<'a>(
     best.map(|(_, s)| s)
 }
 
+static DEAD_BASES: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
 /// Tải (có cache) dữ liệu Winbindex cho một tên file.
 pub struct Winbindex<'h> {
     pub http: &'h Http,
@@ -570,7 +572,16 @@ impl Winbindex<'_> {
         };
         let mut last_err = None;
         let mut not_found = false;
-        for base in &bases {
+        // Nguồn đã lỗi kết nối trong lần chạy này thì bỏ qua (trừ khi mọi nguồn đều lỗi),
+        // để không phải chờ thử lại cho từng file.
+        let dead = DEAD_BASES.lock().map(|d| d.clone()).unwrap_or_default();
+        let alive: Vec<&String> = bases.iter().filter(|b| !dead.contains(*b)).collect();
+        let order: Vec<&String> = if alive.is_empty() {
+            bases.iter().collect()
+        } else {
+            alive
+        };
+        for base in order {
             let url = data_url(base, file_name);
             match self.http.get(&url) {
                 Ok(Some(gz)) => {
@@ -582,7 +593,16 @@ impl Winbindex<'_> {
                     return Ok(Some(idx));
                 }
                 Ok(None) => not_found = true,
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if let Ok(mut d) = DEAD_BASES.lock()
+                        && d.insert(base.clone())
+                    {
+                        eprintln!(
+                            "  ! nguồn dữ liệu {base} không truy cập được, chuyển sang nguồn dự phòng"
+                        );
+                    }
+                    last_err = Some(e);
+                }
             }
         }
 

@@ -6,6 +6,7 @@
 
 mod build;
 mod download;
+mod list;
 mod msdl;
 mod os;
 mod pe;
@@ -162,6 +163,12 @@ struct DlOpts {
     /// Bỏ qua file đã có trên máy (chỉ tải file còn thiếu)
     #[arg(long)]
     only_missing: bool,
+    /// Không dùng dữ liệu Winbindex: chỉ tải theo PE header của file trên máy / trong WinSxS
+    #[arg(long)]
+    no_winbindex: bool,
+    /// Dùng Winbindex trước (đối chiếu SHA-256) thay vì tải theo PE header của file trên máy
+    #[arg(long)]
+    winbindex_first: bool,
 }
 
 impl DlOpts {
@@ -508,19 +515,6 @@ fn cmd_list(app: &App, a: ListArgs) -> Result<bool> {
 
 // ─────────────────────────── download ───────────────────────────
 
-fn read_name_list(path: &Path) -> Result<Vec<String>> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("không đọc được {}", path.display()))?;
-    Ok(text
-        .lines()
-        .map(|l| l.trim_start_matches('\u{feff}'))
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        // Cho phép dòng chứa đường dẫn đầy đủ: lấy tên file.
-        .map(|l| l.rsplit(['\\', '/']).next().unwrap_or(l).to_string())
-        .collect())
-}
-
 /// Tìm update.txt ở thư mục hiện tại, rồi tới thư mục chứa file chạy.
 fn find_default_list() -> Option<PathBuf> {
     let cwd = PathBuf::from(DEFAULT_LIST);
@@ -531,47 +525,65 @@ fn find_default_list() -> Option<PathBuf> {
     exe_dir.is_file().then_some(exe_dir)
 }
 
-/// Bỏ trùng lặp (không phân biệt hoa/thường), giữ thứ tự.
-fn dedup_names(names: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    names
-        .into_iter()
-        .filter(|n| seen.insert(n.to_ascii_lowercase()))
-        .collect()
+fn make_plan(r: Resolved, dl: &DlOpts, jobs: &[Job]) -> Plan {
+    Plan {
+        query: r.query,
+        target: r.target,
+        save: dl.save_opts(),
+        use_winbindex: !dl.no_winbindex,
+        use_reference: !dl.winbindex_first || dl.no_winbindex,
+        wanted: jobs.iter().map(|j| j.name.clone()).collect(),
+    }
 }
 
 fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
-    let mut names = a.names.clone();
-    let list = match &a.list {
+    let mut items: Vec<list::Item> = Vec::new();
+    for n in &a.names {
+        match list::parse_line(n) {
+            list::Line::Item(it) => items.push(it),
+            _ => bail!("tên file không hợp lệ: {n:?}"),
+        }
+    }
+    let list_path = match &a.list {
         Some(l) => Some(l.clone()),
-        None if names.is_empty() => Some(find_default_list().with_context(|| {
+        None if items.is_empty() => Some(find_default_list().with_context(|| {
             format!("không tìm thấy {DEFAULT_LIST} (đặt cạnh file chạy hoặc dùng --list <file>)")
         })?),
         None => None,
     };
-    if let Some(l) = &list {
-        let from_file = read_name_list(l)?;
+    if let Some(l) = &list_path {
+        let (from_file, invalid) = list::read(l)?;
         println!("Danh sách: {} ({} file)", l.display(), from_file.len());
-        names.extend(from_file);
+        for line in &invalid {
+            println!("  ! bỏ qua dòng không phải tên file: {line:?}");
+        }
+        for it in from_file {
+            if !items.contains(&it) {
+                items.push(it);
+            }
+        }
     }
-    let names = dedup_names(names);
-    if names.is_empty() {
+    if items.is_empty() {
         bail!("danh sách file trống");
     }
 
     let r = resolve(&a.sel)?;
-    let jobs: Vec<Job> = names
+    let jobs: Vec<Job> = items
         .into_iter()
-        .map(|name| Job {
-            name,
-            archs: r.archs.clone(),
+        .map(|it| {
+            // Dòng ghi rõ SysWOW64\... → chỉ tải bản 32-bit.
+            let archs = if it.is_wow64_path() && a.sel.arch.is_empty() {
+                vec![Arch::X86]
+            } else {
+                r.archs.clone()
+            };
+            Job {
+                name: it.name,
+                rel: it.rel,
+                archs,
+            }
         })
         .collect();
-    let plan = Plan {
-        query: r.query,
-        target: r.target,
-        save: a.dl.save_opts(),
-    };
     println!(
         "Kiến trúc: {}   Lưu vào: {}",
         r.archs
@@ -579,8 +591,9 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
             .map(|a| a.name())
             .collect::<Vec<_>>()
             .join(", "),
-        plan.save.out.display()
+        a.dl.out.display()
     );
+    let plan = make_plan(r, &a.dl, &jobs);
     download::run(app, &plan, jobs, a.dl.jobs)
 }
 
@@ -700,6 +713,7 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
         .into_iter()
         .map(|(dll, (_, arch))| Job {
             name: dll,
+            rel: None,
             archs: if a.sel.arch.is_empty() {
                 vec![arch.unwrap_or(r.archs[0])]
             } else {
@@ -707,11 +721,7 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
             },
         })
         .collect();
-    let plan = Plan {
-        query: r.query,
-        target: r.target,
-        save: a.dl.save_opts(),
-    };
+    let plan = make_plan(r, &a.dl, &jobs);
     download::run(app, &plan, jobs, a.dl.jobs)
 }
 

@@ -31,9 +31,33 @@ winbin-dl download --only-missing    :: chỉ tải file chưa có trong System3
 winbin-dl download -l D:\ds.txt -o D:\dll
 ```
 
+### Định dạng `update.txt`
+
+```text
+--- 1. NHOM TEP LOI RDP SERVER (TermService & Listener) ---     ← tiêu đề nhóm: bỏ qua
+System32\termsrv.dll                                            ← lưu vào downloads\System32\
+System32\drivers\rdpwd.sys                                      ← lưu vào downloads\System32\drivers\
+SysWOW64\mstscax.dll                                            ← chỉ tải bản 32-bit
+C:\Windows\System32\mstsc.exe                                   ← bỏ "C:\Windows\"
+qwinsta.exe   # ghi chú                                         ← chỉ tên file cũng được
+```
+
+Dòng bắt đầu bằng `---`, `#`, `;`, `//`, `::`, `[` là tiêu đề/chú thích. Ký tự ẩn khi chép từ
+web/Word (zero-width space, BOM, NBSP) được loại bỏ; hỗ trợ file UTF-8 và UTF-16 (Notepad "Unicode").
+Dòng không phải tên file sẽ được báo "bỏ qua dòng ...".
+
 ### Chọn đúng bản file của Windows đang chạy
 
-Với mỗi (tên file, kiến trúc), công cụ thử lần lượt:
+Công cụ chỉ tải **từng file riêng lẻ** (vài trăm KB – vài MB mỗi file) từ msdl.microsoft.com,
+không tải cả gói cập nhật. Với mỗi (tên file, kiến trúc), thử lần lượt:
+
+0. **Tải theo PE header (kiểu symchk, không cần Winbindex):** lấy TimeDateStamp + SizeOfImage từ
+   file đang có trên máy (theo đường dẫn trong danh sách), hoặc từ bản của thành phần đang cài trong
+   kho `WinSxS` nếu file đã bị xóa khỏi System32, rồi tải **bản gốc của Microsoft** đúng bản đó.
+   Nếu file trên máy đã bị sửa (vd. bị patch), công cụ báo "KHÁC file trên máy" và bản tải về là
+   bản gốc. Cách này dùng được cả cho các file Winbindex **không lập chỉ mục**
+   (vd. `rdpwd.sys`, `tdtcp.sys`, `tssecsrv.sys`, `icaapi.dll`, `aaclient.dll`, `rdpinput.dll`).
+   Tắt bằng `--winbindex-first`; chỉ dùng cách này bằng `--no-winbindex` (không tải dữ liệu Winbindex).
 
 1. **File cùng tên đang có trên máy** (System32 / SysWOW64 / drivers): nếu SHA-256 của nó có trong
    Winbindex thì lấy đúng bản đó.
@@ -156,6 +180,8 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `--no-winsxs` | Không đối chiếu WinSxS |
 | `--exact` | Chỉ nhận bản nằm đúng trong bản cập nhật của build |
 | `--only-missing` | Bỏ qua file đã có trên máy |
+| `--no-winbindex` | Không dùng dữ liệu Winbindex, chỉ tải theo PE header của file trên máy / WinSxS |
+| `--winbindex-first` | Dùng Winbindex (đối chiếu SHA-256) trước khi tải theo PE header |
 | `--pdb`, `--dry-run`, `--force`, `--flat`, `-o <dir>` | PDB, chỉ in URL, ghi đè, lưu phẳng, thư mục lưu |
 
 ## Giới hạn
@@ -182,6 +208,7 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `src/pe.rs` | Đọc PE: TimeDateStamp, SizeOfImage, CodeView/PDB, import + delay-import |
 | `src/build.rs` | Số hiệu build, họ build (enablement package), ánh xạ build ↔ phiên bản |
 | `src/os.rs` | Đọc phiên bản Windows đang chạy từ registry (build, UBR, DisplayVersion, kiến trúc) |
+| `src/list.rs` | Đọc update.txt (tiêu đề nhóm, chú thích, ký tự ẩn, đường dẫn System32\\drivers, UTF-16) |
 | `src/winsxs.rs` | Đọc manifest WinSxS để biết bản thành phần nào đang được cài |
 | `src/download.rs` | Pool luồng tải song song, chọn bản theo máy đích, chép từ WinSxS, report.csv |
 | `src/main.rs` | Giao diện dòng lệnh (`download` mặc định, `os`, `list`, `missing`, `pe`, `url`) |

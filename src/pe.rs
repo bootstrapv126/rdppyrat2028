@@ -21,6 +21,8 @@ pub struct PeInfo {
     pub timestamp: u32,
     pub size_of_image: u32,
     pub pdb: Option<PdbInfo>,
+    /// FileVersion trong VS_VERSION_INFO, vd. `10.0.19041.3636`
+    pub file_version: Option<String>,
     /// DLL import thường + delay-load (giữ nguyên chữ hoa/thường, không trùng lặp).
     pub imports: Vec<String>,
 }
@@ -68,8 +70,24 @@ pub fn parse(bytes: &[u8]) -> Result<PeInfo> {
         }
     }
 
+    let file_version = pe
+        .resource_data
+        .as_ref()
+        .and_then(|r| r.version_info.as_ref())
+        .and_then(|v| v.fixed_info.as_ref())
+        .map(|f| {
+            format!(
+                "{}.{}.{}.{}",
+                f.file_version_ms >> 16,
+                f.file_version_ms & 0xffff,
+                f.file_version_ls >> 16,
+                f.file_version_ls & 0xffff
+            )
+        });
+
     Ok(PeInfo {
         machine: pe.header.coff_header.machine,
+        file_version,
         timestamp: pe.header.coff_header.time_date_stamp,
         size_of_image: opt.windows_fields.size_of_image,
         pdb,

@@ -1,6 +1,25 @@
-# Danh sách file cần tải — mỗi dòng một tên file (hoặc đường dẫn đầy đủ, chỉ lấy tên file).
-# Dòng bắt đầu bằng # là chú thích. Đổi tên file này thành update.txt và đặt cạnh winbin-dl.exe.
-termsrv.dll
-rdpwd.sys
-C:\Windows\System32\rdpcorets.dll
-winsta.dll
+--- 1. NHOM TEP LOI RDP SERVER (TermService & Listener) ---
+System32\termsrv.dll
+System32\rdpcorets.dll
+System32\rdpbase.dll
+System32\rdpendp.dll
+System32\rdpudd.dll
+System32\icaapi.dll
+System32\drivers\rdpwd.sys
+System32\drivers\tdtcp.sys
+System32\drivers\tssecsrv.sys
+--- 2. NHOM DICH VU PHU TRO & QUAN LY PHIEN ---
+System32\umrdp.dll
+System32\sessenv.dll
+System32\rdpshell.exe
+System32\rdpinit.exe
+System32\rdpclip.exe
+System32\tscon.exe
+System32\tsdiscon.exe
+System32\qwinsta.exe
+System32\rwinsta.exe
+--- 3. NHOM TEP RDP CLIENT (mstsc.exe) ---
+System32\mstsc.exe
+System32\mstscax.dll
+System32\aaclient.dll
+System32\rdpinput.dll
