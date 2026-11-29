@@ -8,7 +8,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -130,8 +131,12 @@ pub struct Fetched {
     pub sha256: String,
 }
 
-/// Thử lần lượt từng cặp (TimeDateStamp, SizeOfImage); nếu có `expected_sha256` thì chỉ
-/// chấp nhận file có hash khớp (cần thiết khi chỉ có danh sách "ứng viên" SizeOfImage).
+/// Số URL ứng viên dò song song cùng lúc (khi Winbindex chỉ có dữ liệu một phần).
+const CANDIDATE_CONCURRENCY: usize = 6;
+
+/// Thử từng cặp (TimeDateStamp, SizeOfImage); nếu có `expected_sha256` thì chỉ chấp nhận file có
+/// hash khớp. Khi có nhiều "ứng viên" (thiếu SizeOfImage), dò **song song** và dừng ngay khi tìm
+/// thấy — mỗi SizeOfImage là một URL khác nhau, chỉ đúng một cái tồn tại nên kết quả là duy nhất.
 pub fn fetch_binary(
     http: &Http,
     server: &str,
@@ -139,23 +144,79 @@ pub fn fetch_binary(
     ids: &[(u32, u32)],
     expected_sha256: Option<&str>,
 ) -> Result<Option<Fetched>> {
-    let mut mismatched = Vec::new();
-    for &(ts, size) in ids {
-        let url = binary_url(server, name, ts, size);
-        let Some(data) = http.get(&url)? else {
-            continue;
-        };
-        let sha256 = sha256_hex(&data);
-        match expected_sha256 {
-            Some(exp) if !exp.eq_ignore_ascii_case(&sha256) => mismatched.push(url),
-            _ => return Ok(Some(Fetched { url, data, sha256 })),
+    // Một URL: đi thẳng, khỏi tạo luồng.
+    if ids.len() <= 1 {
+        let mut mismatched = Vec::new();
+        for &(ts, size) in ids {
+            let url = binary_url(server, name, ts, size);
+            let Some(data) = http.get(&url)? else {
+                continue;
+            };
+            let sha256 = sha256_hex(&data);
+            match expected_sha256 {
+                Some(exp) if !exp.eq_ignore_ascii_case(&sha256) => mismatched.push(url),
+                _ => return Ok(Some(Fetched { url, data, sha256 })),
+            }
         }
+        if !mismatched.is_empty() {
+            bail!(
+                "đã tải được nhưng SHA-256 không khớp với Winbindex: {}",
+                mismatched.join(", ")
+            );
+        }
+        return Ok(None);
     }
+
+    let cursor = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let found: Mutex<Option<Fetched>> = Mutex::new(None);
+    let mismatched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let last_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let workers = ids.len().min(CANDIDATE_CONCURRENCY);
+
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            let (cursor, stop, found, mismatched, last_err) =
+                (&cursor, &stop, &found, &mismatched, &last_err);
+            sc.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(ts, size)) = ids.get(i) else { break };
+                    let url = binary_url(server, name, ts, size);
+                    match http.get(&url) {
+                        Ok(None) => {}
+                        Ok(Some(data)) => {
+                            let sha256 = sha256_hex(&data);
+                            match expected_sha256 {
+                                Some(exp) if !exp.eq_ignore_ascii_case(&sha256) => {
+                                    mismatched.lock().unwrap().push(url);
+                                }
+                                _ => {
+                                    *found.lock().unwrap() = Some(Fetched { url, data, sha256 });
+                                    stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => *last_err.lock().unwrap() = Some(e),
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(f) = found.into_inner().unwrap() {
+        return Ok(Some(f));
+    }
+    let mismatched = mismatched.into_inner().unwrap();
     if !mismatched.is_empty() {
         bail!(
             "đã tải được nhưng SHA-256 không khớp với Winbindex: {}",
             mismatched.join(", ")
         );
+    }
+    if let Some(e) = last_err.into_inner().unwrap() {
+        return Err(e);
     }
     Ok(None)
 }
@@ -209,5 +270,57 @@ mod tests {
         ];
         assert_eq!(pdb_id(&guid, 1), "3844DBB920174967BE7AA4A2C20430FA1");
         assert_eq!(pdb_id(&guid, 0x1F), "3844DBB920174967BE7AA4A2C20430FA1F");
+    }
+
+    #[test]
+    fn parallel_candidates_find_unique_match() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = b"REAL-FILE-CONTENTS-123".to_vec();
+        let ts = 0x1111_2222u32;
+        let want_size = 0x2_a000u32;
+        let correct = file_id(ts, want_size); // chỉ URL này tồn tại
+        let bodyc = body.clone();
+        let correct_srv = correct.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut st) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let n = st.read(&mut buf).unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]);
+                let first = line.lines().next().unwrap_or("");
+                if first.contains(&correct_srv) {
+                    let h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bodyc.len()
+                    );
+                    let _ = st.write_all(h.as_bytes());
+                    let _ = st.write_all(&bodyc);
+                } else {
+                    let _ = st.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let http = Http::new(1).unwrap();
+        let server = format!("http://127.0.0.1:{port}/download/symbols");
+        let sha = sha256_hex(&body);
+        // 20 ứng viên, cái đúng (k=10) nằm giữa
+        let ids: Vec<(u32, u32)> = (0..20u32).map(|k| (ts, 0x2_0000u32 + k * 0x1000)).collect();
+        assert!(ids.contains(&(ts, want_size)));
+        let f = fetch_binary(&http, &server, "rdpwd.sys", &ids, Some(&sha))
+            .unwrap()
+            .expect("phải tìm thấy ứng viên đúng");
+        assert_eq!(f.sha256, sha);
+        assert!(f.url.contains(&correct));
+
+        // SHA kỳ vọng sai → không chấp nhận, báo mismatch
+        let bad = fetch_binary(&http, &server, "rdpwd.sys", &ids, Some("deadbeef"));
+        assert!(bad.is_err());
     }
 }

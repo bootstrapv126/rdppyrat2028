@@ -331,7 +331,7 @@ struct JobReport {
 /// Chạy toàn bộ danh sách việc với `threads` luồng song song.
 pub fn run(app: &App, plan: &Plan, jobs: Vec<Job>, threads: usize) -> Result<bool> {
     let total = jobs.len();
-    let threads = threads.clamp(1, total.max(1).min(64));
+    let threads = threads.clamp(1, total.clamp(1, 64));
     println!("Bắt đầu: {total} file, {threads} luồng song song\n");
     let started = Instant::now();
 

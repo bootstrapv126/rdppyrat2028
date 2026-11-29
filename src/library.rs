@@ -63,7 +63,7 @@ pub struct BuildOpts {
 pub fn build(app: &App, opts: &BuildOpts) -> Result<bool> {
     fs::create_dir_all(opts.out.join("pool")).ok();
     let total = opts.files.len();
-    let threads = opts.jobs.clamp(1, total.max(1).min(64));
+    let threads = opts.jobs.clamp(1, total.clamp(1, 64));
     println!(
         "Dựng thư viện: {} file × {} build × {} kiến trúc → {} ({} luồng)",
         total,
