@@ -74,19 +74,21 @@ pub fn build(app: &App, opts: &BuildOpts) -> Result<bool> {
     );
 
     let next = AtomicUsize::new(0);
+    let failures = AtomicUsize::new(0);
     let rows: Mutex<Vec<Row>> = Mutex::new(Vec::new());
     let missing: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     thread::scope(|sc| {
         for _ in 0..threads {
-            let (next, rows, missing) = (&next, &rows, &missing);
+            let (next, rows, missing, failures) = (&next, &rows, &missing, &failures);
             sc.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((name, _rel)) = opts.files.get(i) else {
                         break;
                     };
-                    let (r, miss) = build_one(app, opts, name);
+                    let (r, miss, fails) = build_one(app, opts, name);
+                    failures.fetch_add(fails, Ordering::Relaxed);
                     rows.lock().unwrap().extend(r);
                     if let Some(m) = miss {
                         missing.lock().unwrap().push(m);
@@ -95,6 +97,7 @@ pub fn build(app: &App, opts: &BuildOpts) -> Result<bool> {
             });
         }
     });
+    let failures = failures.into_inner();
 
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by(|a, b| {
@@ -126,13 +129,20 @@ pub fn build(app: &App, opts: &BuildOpts) -> Result<bool> {
             "    → các file này chỉ lấy được bằng phương pháp PE header trên máy chạy đúng build."
         );
     }
+    if failures > 0 {
+        println!("  {failures} lượt tải LỖI (mạng/ghi đĩa) — xem các dòng ✗ ở trên.");
+    }
     if !opts.dry_run {
         println!("  Manifest: {}", manifest_path(&opts.out).display());
     }
-    Ok(true)
+    // Thất bại nếu có lỗi tải, hoặc có file cần tải (được index) mà không lấy được gì.
+    let had_indexed = miss.len() < total && !opts.builds.is_empty();
+    let got_nothing = !opts.dry_run && rows.is_empty() && had_indexed;
+    Ok(opts.dry_run || (failures == 0 && !got_nothing))
 }
 
-fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<String>) {
+fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<String>, usize) {
+    let mut fails = 0usize;
     let mut rows = Vec::new();
     let mut indexed = false;
     for &arch in &opts.archs {
@@ -185,6 +195,7 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
                     Ok(Some(f)) => {
                         if let Err(err) = msdl::write_file(&pool, &f.data) {
                             eprintln!("  ✗ {name} {b}: ghi pool lỗi: {err:#}");
+                            fails += 1;
                             continue;
                         }
                         println!(
@@ -203,6 +214,7 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
                     }
                     Err(err) => {
                         eprintln!("  ✗ {name} [{}] build {b}: {err:#}", arch.name());
+                        fails += 1;
                         continue;
                     }
                 }
@@ -218,7 +230,7 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
         }
     }
     let miss = (!indexed).then(|| name.to_ascii_lowercase());
-    (rows, miss)
+    (rows, miss, fails)
 }
 
 fn write_manifest(dir: &Path, rows: &[Row]) -> Result<()> {
