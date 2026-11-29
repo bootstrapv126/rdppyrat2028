@@ -63,7 +63,7 @@ pub struct BuildOpts {
 pub fn build(app: &App, opts: &BuildOpts) -> Result<bool> {
     fs::create_dir_all(opts.out.join("pool")).ok();
     let total = opts.files.len();
-    let threads = opts.jobs.clamp(1, total.max(1));
+    let threads = opts.jobs.clamp(1, total.max(1).min(64));
     println!(
         "Dựng thư viện: {} file × {} build × {} kiến trúc → {} ({} luồng)",
         total,
@@ -155,7 +155,10 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
             let Some(s) = sel.first() else { continue };
             let e = s.entry;
             let sha = e.sha256.clone();
-            let version = e.file_version().unwrap_or(&sha[..8]).to_string();
+            let version = e
+                .file_version()
+                .unwrap_or_else(|| sha.get(..8).unwrap_or(&sha))
+                .to_string();
             let pool = opts.out.join(pool_rel(&sha));
 
             if opts.dry_run {

@@ -331,7 +331,7 @@ struct JobReport {
 /// Chạy toàn bộ danh sách việc với `threads` luồng song song.
 pub fn run(app: &App, plan: &Plan, jobs: Vec<Job>, threads: usize) -> Result<bool> {
     let total = jobs.len();
-    let threads = threads.clamp(1, total.max(1));
+    let threads = threads.clamp(1, total.max(1).min(64));
     println!("Bắt đầu: {total} file, {threads} luồng song song\n");
     let started = Instant::now();
 
@@ -531,6 +531,34 @@ fn with_status(row: &Row, o: Outcome) -> (Outcome, Row) {
     (o, r)
 }
 
+/// Major build từ chuỗi version "10.0.MAJOR.UBR".
+fn version_major(v: &str) -> Option<u32> {
+    let p: Vec<&str> = v.split('.').collect();
+    match p.as_slice() {
+        [_, _, maj, _] | [_, _, maj] => maj.parse().ok(),
+        _ => None,
+    }
+}
+
+/// File tham chiếu có khớp kiến trúc và build yêu cầu (cùng "họ" enablement) không.
+fn reference_matches(path: &Path, want: Option<Build>, arch: Arch) -> bool {
+    let Some(info) = fs::read(path).ok().and_then(|b| pe::parse(&b).ok()) else {
+        return false;
+    };
+    if info.arch() != Some(arch) {
+        return false;
+    }
+    match want {
+        None => true,
+        Some(b) => info
+            .file_version
+            .as_deref()
+            .and_then(version_major)
+            .map(|m| Build::new(m, None).family() == b.family())
+            .unwrap_or(true),
+    }
+}
+
 /// Lấy file từ thư viện offline (data/) theo (tên, kiến trúc, build).
 fn serve_from_library(
     plan: &Plan,
@@ -611,12 +639,19 @@ fn try_reference(
         return Ok(Some((o, r)));
     }
 
-    let mut refs: Vec<(PathBuf, bool, Option<String>)> = Vec::new(); // (đường dẫn, là WinSxS?, version)
-    if let Some(p) = local {
-        refs.push((p, false, None));
-    }
-    for (p, ver) in t.winsxs_copies(name, arch, plan.query.build, &plan.wanted) {
-        refs.push((p, true, Some(ver)));
+    // (đường dẫn, là WinSxS?, version). File trên máy chỉ dùng làm tham chiếu khi khớp build
+    // yêu cầu (hoặc không chỉ định build). Chỉ quét WinSxS — rất tốn khi WinSxS có hàng chục
+    // nghìn thư mục — khi file trên máy không có/không khớp.
+    let mut refs: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
+    let local_ok = local
+        .as_deref()
+        .is_some_and(|p| reference_matches(p, plan.query.build, arch));
+    if local_ok {
+        refs.push((local.unwrap(), false, None));
+    } else {
+        for (p, ver) in t.winsxs_copies(name, arch, plan.query.build, &plan.wanted) {
+            refs.push((p, true, Some(ver)));
+        }
     }
 
     let server = &app.global.symbol_server;
@@ -896,9 +931,10 @@ fn dest_path(
     if single {
         return single_dest(plan, name, arch, rel);
     }
-    let ver = e.file_version().unwrap_or(&e.sha256[..8]);
+    let sha8 = e.sha256.get(..8).unwrap_or(&e.sha256);
+    let ver = e.file_version().unwrap_or(sha8);
     out.join(arch.name())
-        .join(format!("{ver}_{}", &e.sha256[..8]))
+        .join(format!("{ver}_{sha8}"))
         .join(name)
 }
 
@@ -1134,5 +1170,36 @@ pub fn download_pdb_for(app: &App, pe_bytes: &[u8], dir: &Path, log: &mut String
     })();
     if let Err(e) = res {
         let _ = writeln!(log, "      ✗ PDB: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_major_parse() {
+        assert_eq!(version_major("10.0.22631.4460"), Some(22631));
+        assert_eq!(version_major("10.0.19041.3636"), Some(19041));
+        assert_eq!(version_major("10.0.19041"), Some(19041));
+        assert_eq!(version_major("1.1.0.14"), Some(0)); // không phải dạng Windows
+        assert_eq!(version_major("abc"), None);
+    }
+
+    #[test]
+    fn family_match_rule() {
+        // 22631 (23H2) cùng họ 22621 (22H2) -> file dùng chung
+        let want = "22631.4460".parse::<Build>().unwrap();
+        assert_eq!(Build::new(22631, None).family(), want.family());
+        // 19041..19045 cùng họ
+        assert_eq!(
+            Build::new(19041, None).family(),
+            "19045.3803".parse::<Build>().unwrap().family()
+        );
+        // 19045 khác họ 22631
+        assert_ne!(
+            Build::new(19045, None).family(),
+            Build::new(22631, None).family()
+        );
     }
 }

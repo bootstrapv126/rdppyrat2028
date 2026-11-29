@@ -311,7 +311,7 @@ fn reference_pe(
 /// Tải toàn bộ file trong kế hoạch về `out` (thư mục payload), chạy song song.
 pub fn fetch(app: &App, plan: &Plan, out: &Path, threads: usize) -> Result<bool> {
     let total = plan.entries.len();
-    let threads = threads.clamp(1, total.max(1));
+    let threads = threads.clamp(1, total.max(1).min(64));
     println!(
         "Tải {total} file theo kế hoạch, {threads} luồng (OS: {})",
         plan.meta.os

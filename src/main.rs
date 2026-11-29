@@ -754,7 +754,7 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
     // Tự phát hiện mất mạng → xuất file kế hoạch thay vì tải.
     let offline = a.dl.data.is_none()
         && (a.dl.offline
-            || (!a.dl.online && {
+            || (!a.dl.online && !a.dl.dry_run && {
                 println!("Kiểm tra kết nối tới {}…", app.global.symbol_server);
                 let ok = app.http.reachable(&app.global.symbol_server);
                 if !ok {
