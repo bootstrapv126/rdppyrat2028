@@ -1029,13 +1029,23 @@ fn save_entry(
     match msdl::fetch_binary(&app.http, server, name, &ids, Some(&e.sha256))? {
         Some(f) => {
             msdl::write_file(dest, &f.data)?;
+            let matched = f.sha256.eq_ignore_ascii_case(&e.sha256);
+            let note = if matched {
+                "SHA-256 khớp Winbindex".to_string()
+            } else {
+                format!(
+                    "SHA-256 thực {}… (khác bản ghi Winbindex — bản msdl phục vụ cho id này)",
+                    &f.sha256[..f.sha256.len().min(12)]
+                )
+            };
             let _ = writeln!(
                 log,
-                "    ✓ {} ({} byte, SHA-256 khớp)\n      ← {}",
+                "    ✓ {} ({} byte, {note})\n      ← {}",
                 dest.display(),
                 f.data.len(),
                 f.url
             );
+            row.sha256 = f.sha256.clone();
             row.source = f.url.clone();
             if plan.save.pdb {
                 download_pdb_for(app, &f.data, dest.parent().unwrap_or(&plan.save.out), log);

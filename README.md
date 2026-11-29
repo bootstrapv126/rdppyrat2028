@@ -322,6 +322,16 @@ Lệnh `install`:
 > thay một file gốc, hãy tự chiếm quyền thủ công (`takeown`/`icacls`) rồi chép từ thư mục tải về.
 > Hãy thử `--dry-run` trước, và chỉ làm trên máy của chính bạn.
 
+## Về kiểm tra SHA-256 khi tải
+
+- **URL chính xác** (Winbindex có `SizeOfImage`): địa chỉ `(TimeDateStamp, SizeOfImage)` trỏ đúng
+  một binary trên msdl. Công cụ **nhận file msdl phục vụ** và ghi lại SHA-256 **thực** của nó, kể cả
+  khi lệch với bản ghi Winbindex — vì dữ liệu Winbindex lấy từ VirusTotal nên có thể lệch
+  revision/chữ ký, hoặc nhiều bản dùng chung một id (hay gặp với các file nhỏ như `rwinsta.exe`,
+  `tscon.exe`, `qwinsta.exe` mà nhiều build dùng chung bản RTM). Dòng log ghi rõ khi SHA khác.
+- **URL ứng viên** (thiếu `SizeOfImage`): phải đối chiếu SHA-256 để chọn đúng trong nhiều ứng viên,
+  nên vẫn bắt buộc khớp.
+
 ## Giới hạn
 
 - Chỉ tải được file **PE** (exe, dll, sys, ocx, cpl, efi…) mà Microsoft đã đưa lên Symbol Server.

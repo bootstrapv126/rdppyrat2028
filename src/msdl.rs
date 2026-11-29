@@ -134,9 +134,15 @@ pub struct Fetched {
 /// Số URL ứng viên dò song song cùng lúc (khi Winbindex chỉ có dữ liệu một phần).
 const CANDIDATE_CONCURRENCY: usize = 6;
 
-/// Thử từng cặp (TimeDateStamp, SizeOfImage); nếu có `expected_sha256` thì chỉ chấp nhận file có
-/// hash khớp. Khi có nhiều "ứng viên" (thiếu SizeOfImage), dò **song song** và dừng ngay khi tìm
-/// thấy — mỗi SizeOfImage là một URL khác nhau, chỉ đúng một cái tồn tại nên kết quả là duy nhất.
+/// Thử từng cặp (TimeDateStamp, SizeOfImage).
+///
+/// - **Một URL (id chính xác do Winbindex cung cấp):** chấp nhận ngay file msdl trả về — đó là
+///   binary Microsoft định địa chỉ bởi (TimeDateStamp, SizeOfImage), kể cả khi SHA-256 lệch với
+///   bản ghi Winbindex (dữ liệu Winbindex lấy từ VirusTotal, có thể lệch revision/chữ ký, hoặc
+///   nhiều bản dùng chung một id). `Fetched.sha256` là SHA thực của file tải về để bên gọi đối
+///   chiếu/ghi lại.
+/// - **Nhiều URL ứng viên (thiếu SizeOfImage):** phải có `expected_sha256` để chọn đúng; dò
+///   **song song** và dừng khi SHA khớp.
 pub fn fetch_binary(
     http: &Http,
     server: &str,
@@ -144,25 +150,15 @@ pub fn fetch_binary(
     ids: &[(u32, u32)],
     expected_sha256: Option<&str>,
 ) -> Result<Option<Fetched>> {
-    // Một URL: đi thẳng, khỏi tạo luồng.
+    // Một URL: địa chỉ chính xác → nhận file msdl phục vụ (không bác bỏ theo SHA).
     if ids.len() <= 1 {
-        let mut mismatched = Vec::new();
         for &(ts, size) in ids {
             let url = binary_url(server, name, ts, size);
             let Some(data) = http.get(&url)? else {
                 continue;
             };
             let sha256 = sha256_hex(&data);
-            match expected_sha256 {
-                Some(exp) if !exp.eq_ignore_ascii_case(&sha256) => mismatched.push(url),
-                _ => return Ok(Some(Fetched { url, data, sha256 })),
-            }
-        }
-        if !mismatched.is_empty() {
-            bail!(
-                "đã tải được nhưng SHA-256 không khớp với Winbindex: {}",
-                mismatched.join(", ")
-            );
+            return Ok(Some(Fetched { url, data, sha256 }));
         }
         return Ok(None);
     }
@@ -270,6 +266,43 @@ mod tests {
         ];
         assert_eq!(pdb_id(&guid, 1), "3844DBB920174967BE7AA4A2C20430FA1");
         assert_eq!(pdb_id(&guid, 0x1F), "3844DBB920174967BE7AA4A2C20430FA1F");
+    }
+
+    #[test]
+    fn exact_single_id_accepts_despite_sha() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = b"MSDL-SERVES-THIS".to_vec();
+        let bodyc = body.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut st) = stream else { continue };
+                let mut buf = [0u8; 1024];
+                let _ = st.read(&mut buf);
+                let h = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bodyc.len()
+                );
+                let _ = st.write_all(h.as_bytes());
+                let _ = st.write_all(&bodyc);
+            }
+        });
+        let http = Http::new(1).unwrap();
+        let server = format!("http://127.0.0.1:{port}/download/symbols");
+        // id chính xác (1 cặp), SHA kỳ vọng SAI → vẫn nhận file, trả SHA thực
+        let f = fetch_binary(
+            &http,
+            &server,
+            "rwinsta.exe",
+            &[(0x1111_2222, 0xc000)],
+            Some("deadbeef"),
+        )
+        .unwrap()
+        .expect("id chính xác phải nhận file msdl phục vụ");
+        assert_eq!(f.sha256, sha256_hex(&body));
+        assert!(f.url.ends_with("/rwinsta.exe"));
     }
 
     #[test]

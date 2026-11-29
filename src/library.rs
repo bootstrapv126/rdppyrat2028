@@ -7,7 +7,7 @@
 //!
 //! Build mặc định (major) phủ các bản Windows 10/11 client; xem `DEFAULT_BUILDS`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use crate::App;
 use crate::build::{Build, windows_version_of};
 use crate::msdl;
+use crate::pe;
 use crate::winbindex::{self, Arch, Query};
 
 /// Các build major của Windows 10/11 (client) để dựng thư viện mặc định.
@@ -145,6 +146,10 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
     let mut fails = 0usize;
     let mut rows = Vec::new();
     let mut indexed = false;
+    // Khử trùng trong cùng file: nhiều build thường chọn cùng một bản (họ enablement) → cùng
+    // entry Winbindex (khóa theo SHA kỳ vọng). Lưu kết quả thực (sha, version) để tái dùng.
+    let mut done: HashMap<String, (String, String)> = HashMap::new();
+
     for &arch in &opts.archs {
         let index = match app.winbindex().load(name, arch) {
             Ok(Some(i)) => i,
@@ -164,69 +169,91 @@ fn build_one(app: &App, opts: &BuildOpts, name: &str) -> (Vec<Row>, Option<Strin
             let sel = winbindex::select(&index, &q);
             let Some(s) = sel.first() else { continue };
             let e = s.entry;
-            let sha = e.sha256.clone();
-            let version = e
+            let exp_ver = e
                 .file_version()
-                .unwrap_or_else(|| sha.get(..8).unwrap_or(&sha))
+                .unwrap_or_else(|| e.sha256.get(..8).unwrap_or(&e.sha256))
                 .to_string();
-            let pool = opts.out.join(pool_rel(&sha));
 
-            if opts.dry_run {
+            // Đã xử lý entry này cho build khác → tái dùng.
+            if let Some((sha, ver)) = done.get(&e.sha256) {
                 rows.push(Row {
                     build: b.major,
                     arch,
                     file: index.file_name.clone(),
-                    version,
-                    sha256: sha,
+                    version: ver.clone(),
+                    sha256: sha.clone(),
+                    pool: pool_rel(sha),
+                });
+                continue;
+            }
+
+            if opts.dry_run {
+                done.insert(e.sha256.clone(), (e.sha256.clone(), exp_ver.clone()));
+                rows.push(Row {
+                    build: b.major,
+                    arch,
+                    file: index.file_name.clone(),
+                    version: exp_ver,
+                    sha256: e.sha256.clone(),
                     pool: pool_rel(&e.sha256),
                 });
                 continue;
             }
-            // Đã có trong pool (phiên bản này tải cho build khác rồi) → khỏi tải lại.
-            if !pool.is_file() {
-                let ids = e.download_ids();
-                match msdl::fetch_binary(
-                    &app.http,
-                    &app.global.symbol_server,
-                    &index.file_name,
-                    &ids,
-                    Some(&sha),
-                ) {
-                    Ok(Some(f)) => {
-                        if let Err(err) = msdl::write_file(&pool, &f.data) {
-                            eprintln!("  ✗ {name} {b}: ghi pool lỗi: {err:#}");
-                            fails += 1;
-                            continue;
-                        }
-                        println!(
-                            "  ✓ {} [{}] {version} (build {b}) {} byte",
-                            index.file_name,
-                            arch.name(),
-                            f.data.len()
-                        );
-                    }
-                    Ok(None) => {
-                        eprintln!(
-                            "  - {name} [{}] build {b}: msdl không có (404)",
-                            arch.name()
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        eprintln!("  ✗ {name} [{}] build {b}: {err:#}", arch.name());
+
+            let ids = e.download_ids();
+            match msdl::fetch_binary(
+                &app.http,
+                &app.global.symbol_server,
+                &index.file_name,
+                &ids,
+                Some(&e.sha256),
+            ) {
+                Ok(Some(f)) => {
+                    // Phiên bản thực từ PE tải về (có thể khác entry nếu id trỏ bản khác).
+                    let actual_ver = pe::parse(&f.data)
+                        .ok()
+                        .and_then(|p| p.file_version)
+                        .unwrap_or_else(|| exp_ver.clone());
+                    let pool = opts.out.join(pool_rel(&f.sha256));
+                    if !pool.is_file()
+                        && let Err(err) = msdl::write_file(&pool, &f.data)
+                    {
+                        eprintln!("  ✗ {name} {b}: ghi pool lỗi: {err:#}");
                         fails += 1;
                         continue;
                     }
+                    let note = if f.sha256.eq_ignore_ascii_case(&e.sha256) {
+                        ""
+                    } else {
+                        " (SHA khác bản ghi Winbindex — bản msdl phục vụ cho id này)"
+                    };
+                    println!(
+                        "  ✓ {} [{}] {actual_ver} (build {b}) {} byte{note}",
+                        index.file_name,
+                        arch.name(),
+                        f.data.len()
+                    );
+                    done.insert(e.sha256.clone(), (f.sha256.clone(), actual_ver.clone()));
+                    rows.push(Row {
+                        build: b.major,
+                        arch,
+                        file: index.file_name.clone(),
+                        version: actual_ver,
+                        sha256: f.sha256.clone(),
+                        pool: pool_rel(&f.sha256),
+                    });
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "  - {name} [{}] build {b}: msdl không có (404)",
+                        arch.name()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("  ✗ {name} [{}] build {b}: {err:#}", arch.name());
+                    fails += 1;
                 }
             }
-            rows.push(Row {
-                build: b.major,
-                arch,
-                file: index.file_name.clone(),
-                version,
-                sha256: sha,
-                pool: pool_rel(&e.sha256),
-            });
         }
     }
     let miss = (!indexed).then(|| name.to_ascii_lowercase());
