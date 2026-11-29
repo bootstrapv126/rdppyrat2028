@@ -77,18 +77,27 @@ impl Http {
         Ok(Self { client, retries })
     }
 
-    /// Kiểm tra có mạng tới máy chủ không (timeout ngắn, không retry).
-    /// `Ok(true)` nếu kết nối được (kể cả khi máy chủ trả 404); `Ok(false)` nếu lỗi kết nối.
-    pub fn reachable(&self, url: &str) -> bool {
+    /// Kiểm tra có mạng tới symbol server không. Dò file liveness chuẩn `pingme.txt` (SymSrv),
+    /// nới thời gian chờ để mạng chậm/CDN không bị coi nhầm là mất mạng. `true` nếu nhận được bất
+    /// kỳ phản hồi HTTP nào (kể cả 404); `false` chỉ khi lỗi tầng kết nối.
+    pub fn reachable(&self, server: &str) -> bool {
+        let url = format!("{}/pingme.txt", server.trim_end_matches('/'));
         let quick = Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(20))
             .build();
-        match quick {
-            Ok(c) => c.get(url).send().is_ok(),
-            Err(_) => self.client.get(url).send().is_ok(),
+        let client = quick.as_ref().unwrap_or(&self.client);
+        // Thử tối đa 2 lần để bỏ qua trục trặc thoáng qua.
+        for attempt in 0..2 {
+            if client.get(&url).send().is_ok() {
+                return true;
+            }
+            if attempt == 0 {
+                sleep(Duration::from_millis(400));
+            }
         }
+        false
     }
 
     /// GET một URL. Trả `Ok(None)` khi máy chủ báo 404 (không có file).

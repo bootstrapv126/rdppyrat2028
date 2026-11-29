@@ -758,7 +758,9 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
                 println!("Kiểm tra kết nối tới {}…", app.global.symbol_server);
                 let ok = app.http.reachable(&app.global.symbol_server);
                 if !ok {
-                    println!("  → Không có mạng. Sẽ xuất file kế hoạch để chạy trên máy có mạng.");
+                    println!(
+                        "  → Không có mạng. Sẽ xuất file kế hoạch. (Nếu thực ra CÓ mạng, chạy lại với --online để tải thẳng.)"
+                    );
                 }
                 !ok
             }));
