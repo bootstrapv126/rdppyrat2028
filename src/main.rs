@@ -9,6 +9,7 @@ mod download;
 mod install;
 mod list;
 mod msdl;
+mod offline;
 mod os;
 mod pe;
 mod rdpwrap;
@@ -94,6 +95,8 @@ enum Cmd {
     Rdpwrap(RdpwrapArgs),
     /// Chép file đã tải tới đúng vị trí trên hệ thống (sao lưu trước, cần quyền Admin)
     Install(InstallArgs),
+    /// (Máy CÓ mạng) Đọc file kế hoạch offline rồi tải toàn bộ file về thư mục payload
+    Fetch(FetchArgs),
 }
 
 #[derive(Args, Clone, Default)]
@@ -178,6 +181,18 @@ struct DlOpts {
     /// Sau khi tải xong, nếu có termsrv.dll thì sinh rdpwrap.ini (tải kèm PDB, chạy offset finder)
     #[arg(long)]
     rdpwrap_ini: bool,
+    /// Ép chế độ offline: không tải, chỉ xuất file kế hoạch để chạy trên máy có mạng
+    #[arg(long)]
+    offline: bool,
+    /// Ép chế độ online: tải thẳng, bỏ qua tự phát hiện mất mạng
+    #[arg(long)]
+    online: bool,
+    /// File kế hoạch offline (mặc định winbin-dl-plan.txt cạnh file chạy)
+    #[arg(long)]
+    plan: Option<PathBuf>,
+    /// Thư mục payload đã tải từ máy có mạng (mặc định winbin-dl-payload cạnh file chạy)
+    #[arg(long)]
+    payload: Option<PathBuf>,
 }
 
 impl DlOpts {
@@ -301,6 +316,18 @@ struct InstallArgs {
     dry_run: bool,
 }
 
+#[derive(Args)]
+struct FetchArgs {
+    /// File kế hoạch (winbin-dl-plan.txt lấy từ máy không mạng)
+    plan: PathBuf,
+    /// Thư mục lưu payload (mặc định winbin-dl-payload)
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Số luồng tải song song
+    #[arg(short = 'j', long = "jobs", default_value_t = 8)]
+    jobs: usize,
+}
+
 pub struct App {
     pub http: Http,
     pub global: GlobalOpts,
@@ -337,6 +364,7 @@ fn main() -> ExitCode {
             Cmd::Url(a) => cmd_url(a),
             Cmd::Rdpwrap(a) => cmd_rdpwrap(&app, a),
             Cmd::Install(a) => cmd_install(a),
+            Cmd::Fetch(a) => cmd_fetch(&app, a),
         }
     })();
     match result {
@@ -584,7 +612,40 @@ fn make_plan(r: Resolved, dl: &DlOpts, jobs: &[Job]) -> Plan {
     }
 }
 
+fn plan_path(a: &DownloadArgs) -> PathBuf {
+    a.dl.plan.clone().unwrap_or_else(|| {
+        let cwd = PathBuf::from(offline::PLAN_FILE);
+        if cwd.exists() {
+            return cwd;
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join(offline::PLAN_FILE)))
+            .unwrap_or(cwd)
+    })
+}
+
+fn payload_path(a: &DownloadArgs) -> PathBuf {
+    a.dl.payload.clone().unwrap_or_else(|| {
+        let cwd = PathBuf::from(offline::PAYLOAD_DIR);
+        if cwd.is_dir() {
+            return cwd;
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join(offline::PAYLOAD_DIR)))
+            .unwrap_or(cwd)
+    })
+}
+
 fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
+    // CHẾ ĐỘ TIẾP TỤC OFFLINE: có sẵn payload (tải từ máy khác) + file kế hoạch → không cần mạng.
+    let pl = plan_path(&a);
+    let pay = payload_path(&a);
+    if !a.dl.offline && !a.dl.online && pay.is_dir() && pl.is_file() {
+        return cmd_resume(app, &a, &pl, &pay);
+    }
+
     let mut items: Vec<list::Item> = Vec::new();
     for n in &a.names {
         match list::parse_line(n) {
@@ -641,7 +702,30 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
             .join(", "),
         a.dl.out.display()
     );
+    let job_specs: Vec<(String, Option<PathBuf>, Vec<Arch>)> = jobs
+        .iter()
+        .map(|j| (j.name.clone(), j.rel.clone(), j.archs.clone()))
+        .collect();
     let plan = make_plan(r, &a.dl, &jobs);
+
+    // Tự phát hiện mất mạng → xuất file kế hoạch thay vì tải.
+    let offline = a.dl.offline
+        || (!a.dl.online && {
+            println!("Kiểm tra kết nối tới {}…", app.global.symbol_server);
+            let ok = app.http.reachable(&app.global.symbol_server);
+            if !ok {
+                println!("  → Không có mạng. Sẽ xuất file kế hoạch để chạy trên máy có mạng.");
+            }
+            !ok
+        });
+    if offline {
+        let write_to =
+            a.dl.plan
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(offline::PLAN_FILE));
+        return cmd_export(app, &a, &plan, &job_specs, &write_to);
+    }
+
     let ok = download::run(app, &plan, jobs, a.dl.jobs)?;
     if a.dl.rdpwrap_ini && !a.dl.dry_run {
         println!("\n--- Sinh rdpwrap.ini (RDPWrapOffsetFinder) ---");
@@ -650,6 +734,126 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
         }
     }
     Ok(ok)
+}
+
+// ─────────────────────────── offline: export / fetch / resume ───────────────────────────
+
+fn cmd_export(
+    app: &App,
+    a: &DownloadArgs,
+    plan: &Plan,
+    jobs: &[(String, Option<PathBuf>, Vec<Arch>)],
+    plan_file: &Path,
+) -> Result<bool> {
+    let os = os::detect()
+        .map(|o| o.to_string())
+        .unwrap_or_else(|_| match plan.query.build {
+            Some(b) => format!("build {b}"),
+            None => "?".into(),
+        });
+    let ctx = offline::ExportCtx {
+        os,
+        build: plan.query.build,
+        symbol_server: app.global.symbol_server.clone(),
+        rdpwrap_ini: a.dl.rdpwrap_ini,
+        target: plan.target.as_ref(),
+        use_reference: plan.use_reference,
+        wanted: &plan.wanted,
+    };
+    let out_plan = offline::export(&ctx, jobs);
+    let known = out_plan.entries.iter().filter(|e| e.url.is_some()).count();
+    fs::write(plan_file, out_plan.serialize())
+        .with_context(|| format!("không ghi được {}", plan_file.display()))?;
+    println!(
+        "\nĐã xuất kế hoạch: {} ({} mục, {known} có URL sẵn).",
+        plan_file.display(),
+        out_plan.entries.len()
+    );
+    println!("Các bước tiếp theo:");
+    println!("  1. Chép {} sang MÁY CÓ MẠNG.", plan_file.display());
+    println!(
+        "  2. Trên máy đó chạy:  winbin-dl fetch {}",
+        offline::PLAN_FILE
+    );
+    println!(
+        "  3. Chép thư mục {} về, đặt cạnh winbin-dl rồi chạy lại winbin-dl.",
+        offline::PAYLOAD_DIR
+    );
+    Ok(true)
+}
+
+fn cmd_fetch(app: &App, a: FetchArgs) -> Result<bool> {
+    let text = fs::read_to_string(&a.plan)
+        .with_context(|| format!("không đọc được {}", a.plan.display()))?;
+    let plan = offline::Plan::parse(&text)?;
+    let out = a.out.unwrap_or_else(|| PathBuf::from(offline::PAYLOAD_DIR));
+    offline::fetch(app, &plan, &out, a.jobs)
+}
+
+fn cmd_resume(_app: &App, a: &DownloadArgs, plan_file: &Path, payload: &Path) -> Result<bool> {
+    println!(
+        "Chế độ tiếp tục offline: kế hoạch {} + payload {}",
+        plan_file.display(),
+        payload.display()
+    );
+    let text = fs::read_to_string(plan_file)?;
+    let plan = offline::Plan::parse(&text)?;
+
+    // Xác định Windows 64-bit để map SysWOW64.
+    let root = a
+        .sel
+        .system_root
+        .clone()
+        .or_else(|| os::detect().ok().map(|o| o.system_root))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let is_64bit = root.join("SysWOW64").is_dir();
+
+    println!("Xác minh và dựng lại vào {} …", a.dl.out.display());
+    let u = offline::unpack(&plan, payload, &a.dl.out, is_64bit)?;
+    println!("  → {} file OK, {} lỗi/thiếu.", u.copied, u.failed);
+
+    // Sinh rdpwrap.ini từ termsrv.dll + PDB trong payload (không cần mạng).
+    if plan.meta.rdpwrap_ini && !u.termsrv.is_empty() {
+        println!("\n--- Sinh rdpwrap.ini (RDPWrapOffsetFinder, offline) ---");
+        match u.pdbs.as_slice() {
+            [pdb] => {
+                for termsrv in &u.termsrv {
+                    gen_ini_offline(&a.dl.out, termsrv, pdb);
+                }
+            }
+            [] => eprintln!(
+                "  ! không có PDB trong payload → bỏ qua (lúc xuất kế hoạch cần --rdpwrap-ini)"
+            ),
+            _ => eprintln!("  ! có nhiều PDB, không ghép tự động được"),
+        }
+    }
+    println!(
+        "\nXong. Dùng `winbin-dl install --system --from {out}` (và `--ini {out}/rdpwrap.ini`) để chép vào hệ thống.",
+        out = a.dl.out.display()
+    );
+    Ok(u.failed == 0)
+}
+
+fn gen_ini_offline(out: &Path, termsrv: &Path, pdb: &Path) {
+    let res = (|| -> Result<()> {
+        let bytes = fs::read(termsrv)?;
+        let r = rdpwrap::generate(&bytes, pdb)?;
+        for w in &r.warnings {
+            eprintln!("  ! [{}] {w}", r.arch);
+        }
+        let ini = out.join("rdpwrap.ini");
+        merge_ini(&ini, &r.ini)?;
+        println!(
+            "  ✓ rdpwrap.ini: [{}] [{}] ← {}",
+            r.version,
+            r.arch,
+            termsrv.display()
+        );
+        Ok(())
+    })();
+    if let Err(e) = res {
+        eprintln!("  ✗ rdpwrap.ini: {e:#}");
+    }
 }
 
 // ─────────────────────────── missing ───────────────────────────

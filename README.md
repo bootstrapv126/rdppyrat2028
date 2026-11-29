@@ -183,6 +183,46 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `--no-winbindex` | Không dùng dữ liệu Winbindex, chỉ tải theo PE header của file trên máy / WinSxS |
 | `--winbindex-first` | Dùng Winbindex (đối chiếu SHA-256) trước khi tải theo PE header |
 | `--pdb`, `--dry-run`, `--force`, `--flat`, `-o <dir>` | PDB, chỉ in URL, ghi đè, lưu phẳng, thư mục lưu |
+| `--rdpwrap-ini` | Sau khi tải, sinh `rdpwrap.ini` (tải kèm PDB, chạy offset finder) |
+| `--offline` / `--online` | Ép xuất kế hoạch / ép tải thẳng (mặc định: tự phát hiện mất mạng) |
+| `--plan <file>` / `--payload <dir>` | Vị trí file kế hoạch / thư mục payload cho luồng air-gap |
+
+## Máy không có mạng (air-gap): xuất kế hoạch → tải ở máy khác → chạy tiếp
+
+Khi máy đích không có mạng, `winbin-dl` **tự phát hiện** và xuất một file kế hoạch để bạn mang
+sang máy có mạng tải hộ, rồi đem file về chạy tiếp — không cần mạng ở máy đích.
+
+```text
+MÁY KHÔNG MẠNG                         MÁY CÓ MẠNG
+──────────────                         ───────────
+winbin-dl                              winbin-dl fetch winbin-dl-plan.txt
+  → tự thấy mất mạng                     → tải tất cả vào winbin-dl-payload\
+  → xuất winbin-dl-plan.txt
+      (mang file này sang)  ───────────►
+                            ◄───────────  (mang thư mục winbin-dl-payload\ về,
+winbin-dl                                   đặt cạnh winbin-dl.exe)
+  → thấy có plan + payload
+  → xác minh & dựng lại downloads\, sinh rdpwrap.ini (không cần mạng)
+winbin-dl install --system --from downloads
+```
+
+Chi tiết:
+
+1. **Máy không mạng** — chạy `winbin-dl` (có `update.txt` cạnh nó). Nó kiểm tra kết nối; nếu mất
+   mạng thì ghi `winbin-dl-plan.txt` gồm: build Windows đang chạy, và với mỗi file **URL tải thẳng
+   từ msdl** tính được ngay tại chỗ (đọc TimeDateStamp + SizeOfImage của file trong System32/WinSxS,
+   kèm SHA-256), cả URL của PDB `termsrv.dll`. File nào máy không tự tính được URL (không có sẵn)
+   thì để trống — máy có mạng sẽ tự tra Winbindex theo build. Ép bằng `--offline` nếu muốn.
+2. **Máy có mạng** — chép `winbin-dl-plan.txt` sang, chạy `winbin-dl fetch winbin-dl-plan.txt`. Nó
+   tải song song mọi file vào thư mục `winbin-dl-payload\` (xác minh SHA-256 hoặc TimeDateStamp/
+   SizeOfImage), gồm cả các file chỉ có build (tra Winbindex) và PDB.
+3. **Máy không mạng** — chép `winbin-dl-payload\` về, đặt **cạnh `winbin-dl.exe`**, chạy lại
+   `winbin-dl`. Nó thấy plan + payload, xác minh từng file, dựng lại bố cục `downloads\System32\…`
+   và sinh `rdpwrap.ini` từ `termsrv.dll` + PDB trong payload — tất cả offline. Sau đó chạy
+   `winbin-dl install --system --from downloads` để chép vào hệ thống.
+
+> Mặc định file kế hoạch là `winbin-dl-plan.txt`, thư mục payload là `winbin-dl-payload` (đổi bằng
+> `--plan` / `--payload`). Dùng `--online` để bỏ qua tự phát hiện mất mạng và tải thẳng.
 
 ## RDP Wrapper: sinh rdpwrap.ini và cài đặt
 
@@ -268,5 +308,6 @@ Lệnh `install`:
 | `src/winsxs.rs` | Đọc manifest WinSxS để biết bản thành phần nào đang được cài |
 | `src/rdpwrap.rs` | Port RDPWrapOffsetFinder: đọc PDB (symbol RVA) + dịch ngược (iced-x86) → rdpwrap.ini |
 | `src/install.rs` | Chép file tới hệ thống: sao lưu, cần Admin, không ép ghi đè file được bảo vệ |
+| `src/offline.rs` | Luồng air-gap: định dạng file kế hoạch, `fetch` (máy có mạng), xác minh + dựng lại |
 | `src/download.rs` | Pool luồng tải song song, chọn bản theo máy đích, chép từ WinSxS, report.csv |
 | `src/main.rs` | Giao diện dòng lệnh (`download` mặc định, `os`, `list`, `missing`, `pe`, `url`) |

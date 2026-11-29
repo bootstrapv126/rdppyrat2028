@@ -76,6 +76,20 @@ impl Http {
         Ok(Self { client, retries })
     }
 
+    /// Kiểm tra có mạng tới máy chủ không (timeout ngắn, không retry).
+    /// `Ok(true)` nếu kết nối được (kể cả khi máy chủ trả 404); `Ok(false)` nếu lỗi kết nối.
+    pub fn reachable(&self, url: &str) -> bool {
+        let quick = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .build();
+        match quick {
+            Ok(c) => c.get(url).send().is_ok(),
+            Err(_) => self.client.get(url).send().is_ok(),
+        }
+    }
+
     /// GET một URL. Trả `Ok(None)` khi máy chủ báo 404 (không có file).
     pub fn get(&self, url: &str) -> Result<Option<Vec<u8>>> {
         let mut last_err = None;
