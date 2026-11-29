@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use crate::build::{Build, base_build_of, normalize_windows_version};
 use crate::msdl::{self, Http};
+use crate::winsxs::{Manifests, assembly_version};
 
 /// Kiến trúc CPU (theo `machineType` trong PE header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, clap::ValueEnum)]
@@ -135,6 +136,8 @@ pub struct Release {
     pub update: String,
     pub build: Option<Build>,
     pub release_date: Option<String>,
+    /// Tên các assembly (manifest WinSxS) chứa bản file này trong lần phát hành đó.
+    pub assemblies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +256,15 @@ impl Index {
         Index::parse(file_name, &json)
     }
 
+    /// Bản cập nhật mới nhất mà Winbindex biết cho một họ build (để cảnh báo dữ liệu bị trễ).
+    pub fn newest_known(&self, family: u32) -> Option<Build> {
+        self.entries
+            .iter()
+            .flat_map(|e| e.releases.iter().filter_map(|r| r.build))
+            .filter(|b| b.family() == family)
+            .max()
+    }
+
     pub fn find_sha256(&self, sha256: &str) -> Option<&Entry> {
         self.entries
             .iter()
@@ -282,11 +294,17 @@ fn parse_release(winver: &str, update: &str, data: &Value) -> Release {
             });
         (build, date)
     };
+    let assemblies = data
+        .get("assemblies")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
     Release {
         windows_version: winver.to_string(),
         update: update.to_string(),
         build,
         release_date: date,
+        assemblies,
     }
 }
 
@@ -302,13 +320,39 @@ pub struct Query {
     pub all: bool,
 }
 
+/// Căn cứ để chọn một bản file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// File cùng tên đang có trên máy, SHA-256 khớp Winbindex.
+    LocalFile,
+    /// Manifest của thành phần chứa file đang được cài trong WinSxS của máy.
+    Installed,
+    /// File nằm trong đúng bản cập nhật của build yêu cầu.
+    Update,
+    /// File không đổi ở build yêu cầu → bản gần nhất trước đó (vẫn là bản có trên máy ở build đó).
+    Previous,
+    /// Bản mới nhất khớp bộ lọc.
+    Latest,
+}
+
+impl Basis {
+    pub fn note(self) -> &'static str {
+        match self {
+            Basis::LocalFile => "khớp SHA-256 với file đang có trên máy",
+            Basis::Installed => "khớp manifest WinSxS đang cài trên máy",
+            Basis::Update => "nằm đúng trong bản cập nhật của build",
+            Basis::Previous => "file không đổi ở build này → bản gần nhất trước đó",
+            Basis::Latest => "bản mới nhất khớp bộ lọc",
+        }
+    }
+}
+
 /// Một bản file được chọn, kèm lần phát hành khớp với truy vấn.
 #[derive(Debug, Clone)]
 pub struct Selected<'a> {
     pub entry: &'a Entry,
     pub release: Option<&'a Release>,
-    /// `true` nếu không có bản khớp đúng build và đã lùi về bản gần nhất trước đó.
-    pub fallback: bool,
+    pub basis: Basis,
 }
 
 /// Chọn bản file phù hợp.
@@ -369,7 +413,7 @@ pub fn select<'a>(index: &'a Index, q: &Query) -> Vec<Selected<'a>> {
                         Some(Selected {
                             entry: e,
                             release: Some(r),
-                            fallback: false,
+                            basis: Basis::Update,
                         })
                     })
                     .collect();
@@ -377,7 +421,7 @@ pub fn select<'a>(index: &'a Index, q: &Query) -> Vec<Selected<'a>> {
                     out.extend(exact);
                 } else if !q.exact {
                     // Bản mới nhất có build ≤ build yêu cầu.
-                    out.extend(pick_latest(&group, true));
+                    out.extend(pick_latest(&group, Basis::Previous));
                 }
             }
             out
@@ -387,10 +431,10 @@ pub fn select<'a>(index: &'a Index, q: &Query) -> Vec<Selected<'a>> {
             .map(|(e, r)| Selected {
                 entry: e,
                 release: *r,
-                fallback: false,
+                basis: Basis::Latest,
             })
             .collect(),
-        _ => pick_latest(&candidates, false),
+        _ => pick_latest(&candidates, Basis::Latest),
     };
 
     out.sort_by(|a, b| {
@@ -403,10 +447,7 @@ pub fn select<'a>(index: &'a Index, q: &Query) -> Vec<Selected<'a>> {
 }
 
 /// Với mỗi kiến trúc, giữ (các) bản có release mới nhất.
-fn pick_latest<'a>(
-    cands: &[(&'a Entry, Option<&'a Release>)],
-    fallback: bool,
-) -> Vec<Selected<'a>> {
+fn pick_latest<'a>(cands: &[(&'a Entry, Option<&'a Release>)], basis: Basis) -> Vec<Selected<'a>> {
     let mut best: BTreeMap<Option<Arch>, Option<Build>> = BTreeMap::new();
     for (e, r) in cands {
         let b = r.and_then(|r| r.build).or_else(|| e.latest_build());
@@ -424,9 +465,72 @@ fn pick_latest<'a>(
         .map(|(e, r)| Selected {
             entry: e,
             release: *r,
-            fallback,
+            basis,
         })
         .collect()
+}
+
+/// Bản file có SHA-256 trùng với file đang có trên máy.
+pub fn select_local<'a>(index: &'a Index, arch: Arch, sha256: &str) -> Option<Selected<'a>> {
+    let e = index
+        .find_sha256(sha256)
+        .filter(|e| e.arch().is_none_or(|a| a == arch))?;
+    Some(Selected {
+        entry: e,
+        release: e.releases.last(),
+        basis: Basis::LocalFile,
+    })
+}
+
+/// Bản file thuộc thành phần đang cài trong WinSxS của máy.
+///
+/// Nếu WinSxS còn giữ nhiều phiên bản (bản cũ chưa được dọn bằng Disk Cleanup / DISM),
+/// ưu tiên bản có lần phát hành không mới hơn build đang chạy, rồi tới assembly version cao nhất.
+pub fn select_installed<'a>(
+    index: &'a Index,
+    arch: Arch,
+    os_build: Option<Build>,
+    manifests: &Manifests,
+) -> Option<Selected<'a>> {
+    let not_newer = |rb: Option<Build>| match (os_build, rb) {
+        (Some(ob), Some(rb)) => rb.family() == ob.family() && rb <= ob,
+        _ => false,
+    };
+    let mut best: Option<((bool, Vec<u32>), Selected<'a>)> = None;
+    for e in index.entries.iter().filter(|e| e.arch() == Some(arch)) {
+        let present: Vec<(&Release, Vec<u32>)> = e
+            .releases
+            .iter()
+            .flat_map(|r| {
+                r.assemblies
+                    .iter()
+                    .filter(|a| manifests.contains(a))
+                    .map(move |a| (r, assembly_version(a).unwrap_or_default()))
+            })
+            .collect();
+        let Some(ver) = present.iter().map(|(_, v)| v.clone()).max() else {
+            continue;
+        };
+        let ok = present.iter().any(|(r, _)| not_newer(r.build));
+        let release = present
+            .iter()
+            .filter(|(r, _)| not_newer(r.build))
+            .map(|(r, _)| *r)
+            .max_by_key(|r| r.build)
+            .or_else(|| present.iter().map(|(r, _)| *r).max_by_key(|r| r.build));
+        let key = (ok, ver);
+        if best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((
+                key,
+                Selected {
+                    entry: e,
+                    release,
+                    basis: Basis::Installed,
+                },
+            ));
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 /// Tải (có cache) dữ liệu Winbindex cho một tên file.
@@ -519,7 +623,8 @@ mod tests {
                      "size": 5000, "version": "10.0.19041.84 (WinBuild.160101.0800)"},
         "windowsVersions": {
           "2004": {"BASE": {"windowsVersionInfo": {"releaseDate": "2020-05-27"}},
-                   "KB1": {"updateInfo": {"releaseVersion": "19041.329", "releaseDate": "2020-06-09"}}},
+                   "KB1": {"updateInfo": {"releaseVersion": "19041.329", "releaseDate": "2020-06-09"},
+                           "assemblies": {"amd64_test_31bf3856ad364e35_10.0.19041.84_none_aaaa": {}}}},
           "22H2": {"KB2": {"updateInfo": {"releaseVersion": "19045.2006", "releaseDate": "2022-10-18"}}}
         }
       },
@@ -527,7 +632,8 @@ mod tests {
         "fileInfo": {"machineType": 34404, "timestamp": 2000, "virtualSize": 12288,
                      "size": 6000, "version": "10.0.19041.3636"},
         "windowsVersions": {
-          "22H2": {"KB3": {"updateInfo": {"releaseVersion": "19045.3636", "releaseDate": "2023-11-14"}},
+          "22H2": {"KB3": {"updateInfo": {"releaseVersion": "19045.3636", "releaseDate": "2023-11-14"},
+                           "assemblies": {"amd64_test_31bf3856ad364e35_10.0.19041.3636_none_bbbb": {}}},
                    "KB4": {"updateInfo": {"releaseVersion": "19045.3693", "releaseDate": "2023-11-30"}}}
         }
       },
@@ -564,7 +670,7 @@ mod tests {
         };
         let s = select(&i, &q);
         assert_eq!(shas(&s), ["bbbb"]);
-        assert!(!s[0].fallback);
+        assert_eq!(s[0].basis, Basis::Update);
     }
 
     #[test]
@@ -578,7 +684,7 @@ mod tests {
         };
         let s = select(&i, &q);
         assert_eq!(shas(&s), ["aaaa"]);
-        assert!(s[0].fallback);
+        assert_eq!(s[0].basis, Basis::Previous);
         let q = Query { exact: true, ..q };
         assert!(select(&i, &q).is_empty());
     }
@@ -612,7 +718,7 @@ mod tests {
         };
         let s = select(&i, &q);
         assert_eq!(shas(&s), ["aaaa"]);
-        assert!(!s[0].fallback);
+        assert_eq!(s[0].basis, Basis::Update);
     }
 
     #[test]
@@ -628,6 +734,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(shas(&select(&i, &q)), ["dddd"]);
+    }
+
+    #[test]
+    fn installed_and_local() {
+        let i = idx();
+        let dir = std::env::temp_dir().join(format!("winbin-dl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Máy còn giữ cả hai manifest: bản cũ (aaaa) và bản mới (bbbb).
+        for n in [
+            "amd64_test_31bf3856ad364e35_10.0.19041.84_none_aaaa",
+            "amd64_test_31bf3856ad364e35_10.0.19041.3636_none_bbbb",
+        ] {
+            std::fs::write(dir.join(format!("{n}.manifest")), b"").unwrap();
+        }
+        let m = Manifests::load(&dir).unwrap();
+        let os = Some("19045.3803".parse().unwrap());
+        let s = select_installed(&i, Arch::X64, os, &m).unwrap();
+        assert_eq!(s.entry.sha256, "bbbb");
+        assert_eq!(s.basis, Basis::Installed);
+        // Máy ở build cũ hơn: bản mới (manifest đang chờ) không được ưu tiên.
+        let s = select_installed(&i, Arch::X64, Some("19041.400".parse().unwrap()), &m).unwrap();
+        assert_eq!(s.entry.sha256, "aaaa");
+        assert!(select_installed(&i, Arch::X86, os, &m).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            select_local(&i, Arch::X64, "BBBB").unwrap().entry.sha256,
+            "bbbb"
+        );
+        assert!(select_local(&i, Arch::X86, "bbbb").is_none());
+        assert_eq!(i.newest_known(19041), Some("19045.3693".parse().unwrap()));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# Danh sách file cần tải — mỗi dòng một tên file (hoặc đường dẫn đầy đủ, chỉ lấy tên file).
+# Dòng bắt đầu bằng # là chú thích. Đổi tên file này thành update.txt và đặt cạnh winbin-dl.exe.
+termsrv.dll
+rdpwd.sys
+C:\Windows\System32\rdpcorets.dll
+winsta.dll

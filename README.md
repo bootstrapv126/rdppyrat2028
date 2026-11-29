@@ -5,6 +5,50 @@ trực tiếp từ máy chủ symbol của Microsoft (`msdl.microsoft.com`), dù
 [Winbindex](https://winbindex.m417z.com). Không cần trình duyệt, không qua trang trung gian, và
 mọi file tải về đều được **kiểm tra SHA-256** với Winbindex.
 
+## Dùng nhanh (đúng phiên bản Windows đang chạy)
+
+1. Tạo `update.txt` cạnh `winbin-dl.exe`, mỗi dòng một tên file (xem `update.example.txt`).
+2. Chạy:
+
+```bat
+winbin-dl.exe
+```
+
+Công cụ sẽ:
+
+- đọc phiên bản Windows đang chạy từ registry
+  (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`: `CurrentBuildNumber` + `UBR`, đúng số
+  mà `winver` hiển thị, vd. `19045.3803`), cùng kiến trúc gốc của hệ điều hành (x64/ARM64/x86);
+- với mỗi file, chọn **đúng bản thuộc hệ điều hành này** (thứ tự ưu tiên bên dưới);
+- tải **song song** (mặc định 8 luồng, `-j 16` để tăng), kiểm tra SHA-256;
+- lưu vào `downloads\System32\`, `downloads\SysWOW64\`, `downloads\System32\drivers\` (file `.sys`),
+  kèm báo cáo `downloads\report.csv`.
+
+```bat
+winbin-dl os                         :: xem phiên bản Windows phát hiện được
+winbin-dl download --wow64 -j 16     :: tải cả bản 64-bit và 32-bit (SysWOW64), 16 luồng
+winbin-dl download --only-missing    :: chỉ tải file chưa có trong System32
+winbin-dl download -l D:\ds.txt -o D:\dll
+```
+
+### Chọn đúng bản file của Windows đang chạy
+
+Với mỗi (tên file, kiến trúc), công cụ thử lần lượt:
+
+1. **File cùng tên đang có trên máy** (System32 / SysWOW64 / drivers): nếu SHA-256 của nó có trong
+   Winbindex thì lấy đúng bản đó.
+2. **Kho thành phần WinSxS** (`%SystemRoot%\WinSxS\Manifests`): mỗi bản cập nhật cài một manifest
+   cho từng thành phần, và Winbindex lưu đúng tên các manifest này cho từng bản file. Manifest nào
+   đang có trên máy cho biết **chính xác** bản file nào thuộc hệ điều hành, kể cả khi file đã bị xóa
+   khỏi System32. Nếu WinSxS còn giữ nhiều phiên bản (bản cũ chưa dọn), ưu tiên bản không mới hơn
+   build đang chạy.
+3. **Theo build + UBR**: bản nằm trong đúng bản cập nhật đó; nếu file không đổi ở bản cập nhật đó thì
+   lấy bản gần nhất trước đó (vẫn là bản đang có trên máy ở build đó). `--exact` để tắt việc lùi.
+
+Nếu bản cần lấy còn nguyên trong `WinSxS\<thành phần>\` thì công cụ **chép từ đó** (đối chiếu SHA-256),
+không cần tải. Nếu máy đã cài bản cập nhật mới hơn dữ liệu Winbindex, công cụ báo rõ và chép bản mới
+từ WinSxS vào `downloads\winsxs-newer\` (khi bản đó còn đầy đủ trong WinSxS).
+
 ## Cách hoạt động
 
 1. Lấy dữ liệu của file từ Winbindex:
@@ -29,7 +73,7 @@ mọi file tải về đều được **kiểm tra SHA-256** với Winbindex.
 |---|---|
 | `--build 19045.3803` | Bản nằm trong đúng bản cập nhật đó. Nếu file **không thay đổi** ở bản cập nhật đó, lùi về bản mới nhất trước nó (đó chính là bản có trên máy ở build 19045.3803). Dùng `--exact` để tắt việc lùi này. |
 | `--build 19045` | Bản mới nhất của build 19045. Thêm `--all` để lấy mọi bản. |
-| `--build auto` | (Trên Windows) Lấy build của chính máy đang chạy qua lệnh `ver`. |
+| (không có `--build`/`--winver`) hoặc `--build auto` | Lấy phiên bản Windows đang chạy (registry, dự phòng bằng lệnh `ver`) và dùng thêm file local + WinSxS như trên. |
 | `--winver 22H2` / `--winver 11-24H2` | Lọc theo phiên bản Windows (khóa của Winbindex). |
 
 Các build chỉ khác nhau bởi *enablement package* được coi là một vì dùng chung file và UBR:
@@ -41,6 +85,10 @@ Các build chỉ khác nhau bởi *enablement package* được coi là một v�
 ```bash
 cargo build --release
 # file chạy: target/release/winbin-dl(.exe)
+
+# Biên dịch chéo từ Linux sang Windows
+rustup target add x86_64-pc-windows-gnu      # cần gói mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 Biên dịch được trên Windows, Linux và macOS (dùng rustls + kho chứng chỉ của hệ điều hành).
@@ -57,8 +105,11 @@ winbin-dl list termsrv.dll --winver 11-24H2 --urls
 # Tải nhiều file cho đúng build 19045.3803
 winbin-dl download termsrv.dll rdpwd.sys ntdll.dll --build 19045.3803 -o downloads
 
-# Tải theo danh sách (mỗi dòng một tên file, dòng bắt đầu bằng # là chú thích)
-winbin-dl download -l thieu.txt --build auto --arch x64 -o C:\dll
+# Tải theo danh sách cho một build khác (máy khác), 16 luồng, cả x64 và x86
+winbin-dl download -l update.txt --build 22631.4460 --arch x64,x86 -j 16 -o C:\dll
+
+# Đối chiếu với một bộ Windows offline (ổ đĩa/ảnh đã mount)
+winbin-dl download -l update.txt --build 19045.3803 --system-root E:\Windows
 
 # Chỉ in URL, không tải; tải kèm PDB
 winbin-dl download ntdll.dll --build 22631.4460 --dry-run
@@ -66,8 +117,8 @@ winbin-dl download ntdll.dll --build 22631.4460 --pdb
 
 # Tìm DLL bị thiếu (đệ quy theo bảng import + delay-import) của một chương trình
 winbin-dl missing app.exe --write thieu.txt
-# ...và tải luôn chúng về theo build của máy
-winbin-dl missing app.exe --download --build auto -o .\dll-thieu
+# ...và tải luôn chúng về đúng phiên bản Windows đang chạy
+winbin-dl missing app.exe --download -o .\dll-thieu
 
 # Kiểu symchk: đọc TimeDateStamp/SizeOfImage/PDB từ file có sẵn, tải lại bản gốc + PDB
 winbin-dl pe C:\Windows\System32\termsrv.dll --lookup --download-bin --download-pdb
@@ -76,8 +127,10 @@ winbin-dl pe C:\Windows\System32\termsrv.dll --lookup --download-bin --download-
 winbin-dl url rdpwd.sys 0x67123456 0x2a000
 ```
 
-Cấu trúc thư mục khi tải: `<out>/<arch>/<tên_file>/<file_version>/<tên_file>`,
-hoặc `<out>/<tên_file>` với `--flat`.
+Cấu trúc thư mục khi tải: theo máy đích `<out>/System32|SysWOW64[/drivers]/<tên_file>`;
+khi chỉ định build thủ công `<out>/<arch>/<tên_file>`; khi có nhiều bản (`--all`)
+`<out>/<arch>/<version>_<sha8>/<tên_file>`; `--flat` → `<out>/<tên_file>`.
+Báo cáo `report.csv` gồm: file, arch, trạng thái, version, căn cứ chọn, KB/build, SHA-256, nguồn, đường dẫn.
 
 Mã thoát: `0` tất cả thành công, `1` có file không tải được / còn thiếu, `2` lỗi.
 
@@ -90,6 +143,21 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `--symbol-server <url>` | Symbol server khác (mặc định msdl.microsoft.com) |
 | `--retries <n>` | Số lần thử lại khi lỗi mạng (mặc định 3) |
 
+### Tùy chọn của `download`
+
+| Tùy chọn | Ý nghĩa |
+|---|---|
+| `-l, --list <file>` | File danh sách (mặc định `update.txt` ở thư mục hiện tại hoặc cạnh file chạy) |
+| `-j, --jobs <n>` | Số luồng tải song song (mặc định 8) |
+| `-a, --arch x64,x86` | Kiến trúc (mặc định: kiến trúc của Windows đang chạy) |
+| `--wow64` | Thêm bản 32-bit (SysWOW64) trên Windows 64-bit |
+| `-b, --build <b>` / `-w, --winver <v>` | Tải cho build/phiên bản khác thay vì máy đang chạy |
+| `--system-root <dir>` | Thư mục Windows để đối chiếu file local + WinSxS |
+| `--no-winsxs` | Không đối chiếu WinSxS |
+| `--exact` | Chỉ nhận bản nằm đúng trong bản cập nhật của build |
+| `--only-missing` | Bỏ qua file đã có trên máy |
+| `--pdb`, `--dry-run`, `--force`, `--flat`, `-o <dir>` | PDB, chỉ in URL, ghi đè, lưu phẳng, thư mục lưu |
+
 ## Giới hạn
 
 - Chỉ tải được file **PE** (exe, dll, sys, ocx, cpl, efi…) mà Microsoft đã đưa lên Symbol Server.
@@ -99,6 +167,10 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 - Winbindex chủ yếu lập chỉ mục Windows 10/11 client; bản Insider dùng nguồn dữ liệu riêng chưa được hỗ trợ.
 - Không phải bản cập nhật nào cũng có trong Winbindex; khi không khớp đúng build, công cụ sẽ báo rõ
   là đang dùng bản gần nhất trước đó.
+- Nếu không đọc được `WinSxS\Manifests` (thiếu quyền), công cụ báo và chỉ chọn theo build;
+  chạy bằng quyền Administrator để dùng đầy đủ việc đối chiếu WinSxS.
+- Nếu máy vừa cài bản cập nhật mà Winbindex chưa lập chỉ mục, công cụ cảnh báo; chạy lại với
+  `--refresh` sau khi Winbindex cập nhật.
 - DLL "API set" (`api-ms-win-*`, `ext-ms-*`) là tên ảo, lệnh `missing` bỏ qua chúng.
 
 ## Cấu trúc mã nguồn
@@ -108,5 +180,8 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `src/winbindex.rs` | Tải/cache/parse JSON Winbindex, chọn bản theo build, sinh URL ứng viên |
 | `src/msdl.rs` | Ghép URL file/PDB của Symbol Server, HTTP client có retry, kiểm tra SHA-256 |
 | `src/pe.rs` | Đọc PE: TimeDateStamp, SizeOfImage, CodeView/PDB, import + delay-import |
-| `src/build.rs` | Số hiệu build, họ build (enablement package), phát hiện build của máy |
-| `src/main.rs` | Giao diện dòng lệnh (`list`, `download`, `missing`, `pe`, `url`) |
+| `src/build.rs` | Số hiệu build, họ build (enablement package), ánh xạ build ↔ phiên bản |
+| `src/os.rs` | Đọc phiên bản Windows đang chạy từ registry (build, UBR, DisplayVersion, kiến trúc) |
+| `src/winsxs.rs` | Đọc manifest WinSxS để biết bản thành phần nào đang được cài |
+| `src/download.rs` | Pool luồng tải song song, chọn bản theo máy đích, chép từ WinSxS, report.csv |
+| `src/main.rs` | Giao diện dòng lệnh (`download` mặc định, `os`, `list`, `missing`, `pe`, `url`) |

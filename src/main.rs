@@ -1,10 +1,16 @@
 //! winbin-dl — tải các file hệ thống Windows (DLL/SYS/EXE...) theo đúng build/phiên bản
 //! trực tiếp từ Microsoft Symbol Server (msdl.microsoft.com), dùng dữ liệu Winbindex.
+//!
+//! Chạy không tham số: đọc danh sách file trong `update.txt`, tự lấy phiên bản Windows đang
+//! chạy và tải song song đúng bản file của hệ điều hành đó.
 
 mod build;
+mod download;
 mod msdl;
+mod os;
 mod pe;
 mod winbindex;
+mod winsxs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -16,30 +22,37 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use build::Build;
+use download::{Job, Plan, SaveOpts, Target};
 use msdl::Http;
-use winbindex::{Arch, Entry, Query, Selected, Winbindex};
+use winbindex::{Arch, Basis, Entry, Query, Selected, Winbindex};
+
+/// Tên file danh sách mặc định.
+const DEFAULT_LIST: &str = "update.txt";
 
 #[derive(Parser)]
 #[command(
     name = "winbin-dl",
     version,
-    about = "Tải file hệ thống Windows (DLL/SYS/EXE) theo build từ msdl.microsoft.com, dùng dữ liệu Winbindex",
-    after_help = "Ví dụ:\n  \
-      winbin-dl list termsrv.dll --build 19045\n  \
+    about = "Tải file hệ thống Windows (DLL/SYS/EXE) đúng phiên bản Windows đang chạy, từ msdl.microsoft.com + Winbindex",
+    after_help = "Chạy không tham số = `winbin-dl download`: đọc update.txt, tự lấy phiên bản Windows đang chạy, tải song song.\n\n\
+      Ví dụ:\n  \
+      winbin-dl                                   (update.txt + Windows đang chạy)\n  \
+      winbin-dl os                                (xem phiên bản Windows phát hiện được)\n  \
+      winbin-dl download -l update.txt -j 16 --wow64\n  \
       winbin-dl download termsrv.dll rdpwd.sys --build 19045.3803\n  \
-      winbin-dl download -l thieu.txt --build auto -o C:\\dll\n  \
-      winbin-dl missing app.exe --download --build 22631.4460\n  \
+      winbin-dl list termsrv.dll --build 19045\n  \
+      winbin-dl missing app.exe --download\n  \
       winbin-dl pe C:\\Windows\\System32\\ntdll.dll --download-pdb"
 )]
 struct Cli {
     #[command(flatten)]
     global: GlobalOpts,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Args)]
-struct GlobalOpts {
+pub struct GlobalOpts {
     /// Thư mục cache dữ liệu Winbindex
     #[arg(long, global = true, default_value = ".winbindex-cache")]
     cache_dir: PathBuf,
@@ -54,7 +67,7 @@ struct GlobalOpts {
     winbindex_urls: Vec<String>,
     /// Symbol server
     #[arg(long, global = true, default_value = msdl::DEFAULT_SYMBOL_SERVER)]
-    symbol_server: String,
+    pub symbol_server: String,
     /// Số lần thử lại khi lỗi mạng
     #[arg(long, global = true, default_value_t = 3)]
     retries: u32,
@@ -62,10 +75,12 @@ struct GlobalOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Tải file theo phiên bản Windows đang chạy (mặc định) hoặc theo build chỉ định
+    Download(DownloadArgs),
+    /// Hiện phiên bản Windows đang chạy (build, UBR, kiến trúc, WinSxS)
+    Os(OsArgs),
     /// Liệt kê các bản (version/build/KB) của một file trong Winbindex
     List(ListArgs),
-    /// Tải file theo build/phiên bản Windows
-    Download(DownloadArgs),
     /// Tìm các DLL bị thiếu mà file EXE/DLL cần (đệ quy), tùy chọn tải về
     Missing(MissingArgs),
     /// Đọc TimeDateStamp/SizeOfImage/PDB của file PE có sẵn và tải lại từ msdl (kiểu symchk)
@@ -74,23 +89,40 @@ enum Cmd {
     Url(UrlArgs),
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default)]
 struct SelectOpts {
-    /// Build Windows: 19045, 19045.3803, 10.0.22631.4460 hoặc `auto` (build của máy này)
+    /// Build Windows: 19045, 19045.3803, 10.0.22631.4460 hoặc `auto`.
+    /// Bỏ trống (và không có --winver/--all) = tự lấy phiên bản Windows đang chạy
     #[arg(short, long)]
     build: Option<String>,
     /// Phiên bản Windows theo khóa Winbindex: 1809, 21H2, 22H2, 11-23H2, 11-24H2...
     #[arg(short = 'w', long = "winver")]
     windows_version: Option<String>,
-    /// Kiến trúc (mặc định: theo máy đang chạy)
-    #[arg(short, long, value_enum)]
-    arch: Option<Arch>,
+    /// Kiến trúc, lặp lại hoặc ngăn cách bằng dấu phẩy (mặc định: kiến trúc của Windows đang chạy)
+    #[arg(short, long, value_enum, value_delimiter = ',')]
+    arch: Vec<Arch>,
+    /// Tải thêm bản 32-bit (SysWOW64) trên Windows 64-bit
+    #[arg(long)]
+    wow64: bool,
     /// Chỉ nhận bản khớp đúng build, không lùi về bản gần nhất trước đó
     #[arg(long)]
     exact: bool,
-    /// Lấy mọi bản khớp thay vì chỉ bản mới nhất
+    /// Lấy mọi bản khớp thay vì chỉ bản mới nhất (chế độ thủ công)
     #[arg(long)]
     all: bool,
+    /// Thư mục Windows để đối chiếu (file local + WinSxS). Mặc định: %SystemRoot% của máy đang chạy
+    #[arg(long, value_name = "DIR")]
+    system_root: Option<PathBuf>,
+    /// Không đối chiếu manifest WinSxS
+    #[arg(long)]
+    no_winsxs: bool,
+}
+
+#[derive(Args)]
+struct OsArgs {
+    /// Thư mục Windows (mặc định: của máy đang chạy)
+    #[arg(long, value_name = "DIR")]
+    system_root: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -112,7 +144,10 @@ struct DlOpts {
     /// Thư mục lưu
     #[arg(short, long, default_value = "downloads")]
     out: PathBuf,
-    /// Lưu thẳng <out>/<tên_file> thay vì <out>/<arch>/<tên_file>/<version>/<tên_file>
+    /// Số luồng tải song song
+    #[arg(short = 'j', long = "jobs", default_value_t = 8)]
+    jobs: usize,
+    /// Lưu thẳng <out>/<tên_file>
     #[arg(long)]
     flat: bool,
     /// Tải luôn file PDB (symbol) tương ứng
@@ -124,13 +159,29 @@ struct DlOpts {
     /// Ghi đè file đã có
     #[arg(long)]
     force: bool,
+    /// Bỏ qua file đã có trên máy (chỉ tải file còn thiếu)
+    #[arg(long)]
+    only_missing: bool,
+}
+
+impl DlOpts {
+    fn save_opts(&self) -> SaveOpts {
+        SaveOpts {
+            out: self.out.clone(),
+            flat: self.flat,
+            pdb: self.pdb,
+            dry_run: self.dry_run,
+            force: self.force,
+            only_missing: self.only_missing,
+        }
+    }
 }
 
 #[derive(Args)]
 struct DownloadArgs {
     /// Tên các file cần tải, vd. termsrv.dll rdpwd.sys
     names: Vec<String>,
-    /// File danh sách (mỗi dòng một tên file, `#` là chú thích)
+    /// File danh sách (mỗi dòng một tên file, `#` là chú thích). Mặc định: update.txt
     #[arg(short, long = "list")]
     list: Option<PathBuf>,
     #[command(flatten)]
@@ -139,12 +190,19 @@ struct DownloadArgs {
     dl: DlOpts,
 }
 
+/// Dùng để tạo `DownloadArgs` mặc định khi chạy không có lệnh con.
+#[derive(Parser)]
+struct DefaultDownload {
+    #[command(flatten)]
+    a: DownloadArgs,
+}
+
 #[derive(Args)]
 struct MissingArgs {
     /// File EXE/DLL/SYS cần kiểm tra
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// Thư mục tìm DLL (lặp lại được). Mặc định: thư mục của file + System32/SysWOW64 (trên Windows)
+    /// Thư mục tìm DLL (lặp lại được). Mặc định: thư mục của file + System32/SysWOW64
     #[arg(short = 'd', long = "search-dir")]
     search_dirs: Vec<PathBuf>,
     /// Không kiểm tra đệ quy phụ thuộc của các DLL tìm thấy
@@ -190,13 +248,13 @@ struct UrlArgs {
     size_of_image: String,
 }
 
-struct App {
-    http: Http,
-    global: GlobalOpts,
+pub struct App {
+    pub http: Http,
+    pub global: GlobalOpts,
 }
 
 impl App {
-    fn winbindex(&self) -> Winbindex<'_> {
+    pub fn winbindex(&self) -> Winbindex<'_> {
         Winbindex {
             http: &self.http,
             cache_dir: (!self.global.no_cache).then(|| self.global.cache_dir.clone()),
@@ -209,14 +267,18 @@ impl App {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let cmd = cli
+        .cmd
+        .unwrap_or_else(|| Cmd::Download(DefaultDownload::parse_from(["winbin-dl"]).a));
     let result = (|| -> Result<bool> {
         let app = App {
             http: Http::new(cli.global.retries)?,
             global: cli.global,
         };
-        match cli.cmd {
-            Cmd::List(a) => cmd_list(&app, a),
+        match cmd {
             Cmd::Download(a) => cmd_download(&app, a),
+            Cmd::Os(a) => cmd_os(a),
+            Cmd::List(a) => cmd_list(&app, a),
             Cmd::Missing(a) => cmd_missing(&app, a),
             Cmd::Pe(a) => cmd_pe(&app, a),
             Cmd::Url(a) => cmd_url(a),
@@ -232,23 +294,133 @@ fn main() -> ExitCode {
     }
 }
 
-fn make_query(sel: &SelectOpts, default_arch: Option<Arch>) -> Result<Query> {
+/// Truy vấn cho lệnh `list` (không cần thông tin máy đích).
+fn make_query(sel: &SelectOpts) -> Result<Query> {
     let build = match sel.build.as_deref() {
         None => None,
         Some(b) if b.eq_ignore_ascii_case("auto") => {
-            let b = build::detect_local_build()?;
-            eprintln!("Build của máy này: {b}");
-            Some(b)
+            let os = os::detect()?;
+            eprintln!("Windows đang chạy: {os}");
+            Some(os.build)
         }
         Some(b) => Some(b.parse::<Build>()?),
     };
     Ok(Query {
-        arch: sel.arch.or(default_arch),
+        arch: sel.arch.first().copied(),
         build,
         windows_version: sel.windows_version.clone(),
         exact: sel.exact,
         all: sel.all,
     })
+}
+
+/// Kết quả phân giải: truy vấn, máy đích và các kiến trúc mặc định.
+struct Resolved {
+    query: Query,
+    target: Option<Target>,
+    archs: Vec<Arch>,
+}
+
+/// Quyết định tải theo Windows đang chạy (mặc định) hay theo build người dùng chỉ định.
+fn resolve(sel: &SelectOpts) -> Result<Resolved> {
+    let auto = match sel.build.as_deref() {
+        None => sel.windows_version.is_none() && !sel.all,
+        Some(b) => b.eq_ignore_ascii_case("auto"),
+    };
+    let is_64 = |a: Arch| matches!(a, Arch::X64 | Arch::Arm64);
+
+    if auto {
+        let os = os::detect().context("cần biết phiên bản Windows để tải đúng bản file")?;
+        println!("Windows đang chạy: {os}  [nguồn: {}]", os.source);
+        if os.build.ubr.is_none() {
+            println!(
+                "  ! không đọc được UBR (số bản cập nhật) → sẽ lấy bản mới nhất của build {}",
+                os.build.major
+            );
+        }
+        let root = sel
+            .system_root
+            .clone()
+            .unwrap_or_else(|| os.system_root.clone());
+        let target = Target::new(root, !sel.no_winsxs);
+        let mut archs = if sel.arch.is_empty() {
+            vec![os.arch]
+        } else {
+            sel.arch.clone()
+        };
+        if sel.wow64 && is_64(os.arch) && !archs.contains(&Arch::X86) {
+            archs.push(Arch::X86);
+        }
+        return Ok(Resolved {
+            query: Query {
+                arch: None,
+                build: Some(os.build),
+                windows_version: None,
+                exact: sel.exact,
+                all: false,
+            },
+            target: Some(target),
+            archs,
+        });
+    }
+
+    let build = sel.build.as_deref().map(str::parse::<Build>).transpose()?;
+    let mut archs = if sel.arch.is_empty() {
+        vec![Arch::host()]
+    } else {
+        sel.arch.clone()
+    };
+    if sel.wow64 && archs.iter().any(|a| is_64(*a)) && !archs.contains(&Arch::X86) {
+        archs.push(Arch::X86);
+    }
+    if let Some(b) = build {
+        println!(
+            "Build chỉ định: {b} ({})",
+            build::windows_version_of(b.major).unwrap_or("?")
+        );
+    }
+    Ok(Resolved {
+        query: Query {
+            arch: None,
+            build,
+            windows_version: sel.windows_version.clone(),
+            exact: sel.exact,
+            all: sel.all,
+        },
+        target: sel
+            .system_root
+            .clone()
+            .map(|r| Target::new(r, !sel.no_winsxs)),
+        archs,
+    })
+}
+
+// ───────────────────────────── os ─────────────────────────────
+
+fn cmd_os(a: OsArgs) -> Result<bool> {
+    let os = os::detect()?;
+    println!("Hệ điều hành    : {}", os.product_name);
+    println!(
+        "Phiên bản       : {}",
+        os.display_version.as_deref().unwrap_or("?")
+    );
+    println!("Edition         : {}", os.edition.as_deref().unwrap_or("?"));
+    println!("Build           : {}", os.build);
+    println!("Khóa Winbindex  : {}", os.winbindex_key().unwrap_or("?"));
+    println!("Kiến trúc       : {}", os.arch.name());
+    println!("SystemRoot      : {}", os.system_root.display());
+    println!("Nguồn           : {}", os.source);
+    let root = a.system_root.unwrap_or(os.system_root);
+    let t = Target::new(root, true);
+    println!(
+        "Windows 64-bit  : {}",
+        if t.is_64bit {
+            "có (có SysWOW64)"
+        } else {
+            "không"
+        }
+    );
+    Ok(true)
 }
 
 fn release_label(s: &Selected) -> String {
@@ -271,7 +443,7 @@ fn entry_urls(server: &str, name: &str, e: &Entry) -> Vec<String> {
 // ───────────────────────────── list ─────────────────────────────
 
 fn cmd_list(app: &App, a: ListArgs) -> Result<bool> {
-    let mut q = make_query(&a.sel, None)?;
+    let mut q = make_query(&a.sel)?;
     let arch = q.arch.unwrap_or(Arch::host());
     let Some(index) = app.winbindex().load(&a.name, arch)? else {
         bail!("Winbindex không có dữ liệu cho {}", a.name);
@@ -324,7 +496,7 @@ fn cmd_list(app: &App, a: ListArgs) -> Result<bool> {
             release_label(s),
             &e.sha256[..e.sha256.len().min(6)],
             url,
-            if s.fallback {
+            if s.basis == Basis::Previous {
                 "  [bản gần nhất trước build yêu cầu]"
             } else {
                 ""
@@ -336,45 +508,12 @@ fn cmd_list(app: &App, a: ListArgs) -> Result<bool> {
 
 // ─────────────────────────── download ───────────────────────────
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-enum Outcome {
-    Downloaded,
-    AlreadyPresent,
-    DryRun,
-    NotInWinbindex,
-    NoMatchingVersion,
-    NoDownloadInfo,
-    NotOnServer,
-    Failed,
-}
-
-impl Outcome {
-    fn ok(self) -> bool {
-        matches!(
-            self,
-            Outcome::Downloaded | Outcome::AlreadyPresent | Outcome::DryRun
-        )
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Outcome::Downloaded => "đã tải",
-            Outcome::AlreadyPresent => "đã có sẵn (SHA-256 khớp)",
-            Outcome::DryRun => "chỉ in URL (--dry-run)",
-            Outcome::NotInWinbindex => "không có trong Winbindex",
-            Outcome::NoMatchingVersion => "không có bản khớp build/phiên bản",
-            Outcome::NoDownloadInfo => "Winbindex thiếu TimeDateStamp/SizeOfImage",
-            Outcome::NotOnServer => "msdl không có file (404)",
-            Outcome::Failed => "lỗi",
-        }
-    }
-}
-
 fn read_name_list(path: &Path) -> Result<Vec<String>> {
     let text =
         fs::read_to_string(path).with_context(|| format!("không đọc được {}", path.display()))?;
     Ok(text
         .lines()
+        .map(|l| l.trim_start_matches('\u{feff}'))
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
         // Cho phép dòng chứa đường dẫn đầy đủ: lấy tên file.
@@ -382,213 +521,70 @@ fn read_name_list(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Tìm update.txt ở thư mục hiện tại, rồi tới thư mục chứa file chạy.
+fn find_default_list() -> Option<PathBuf> {
+    let cwd = PathBuf::from(DEFAULT_LIST);
+    if cwd.is_file() {
+        return Some(cwd);
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.join(DEFAULT_LIST);
+    exe_dir.is_file().then_some(exe_dir)
+}
+
+/// Bỏ trùng lặp (không phân biệt hoa/thường), giữ thứ tự.
+fn dedup_names(names: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .filter(|n| seen.insert(n.to_ascii_lowercase()))
+        .collect()
+}
+
 fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
     let mut names = a.names.clone();
-    if let Some(l) = &a.list {
-        names.extend(read_name_list(l)?);
-    }
-    if names.is_empty() {
-        bail!("chưa có tên file nào (truyền tên file hoặc --list <file>)");
-    }
-    if a.sel.build.is_none() && a.sel.windows_version.is_none() && !a.sel.all {
-        bail!(
-            "cần chỉ định --build <số build|auto> hoặc --winver <phiên bản> (hoặc --all để lấy bản mới nhất)"
-        );
-    }
-    let q = make_query(&a.sel, Some(Arch::host()))?;
-    let jobs: Vec<(String, Query)> = names.into_iter().map(|n| (n, q.clone())).collect();
-    run_downloads(app, &jobs, &a.dl)
-}
-
-fn run_downloads(app: &App, jobs: &[(String, Query)], dl: &DlOpts) -> Result<bool> {
-    let mut summary: BTreeMap<Outcome, Vec<String>> = BTreeMap::new();
-    for (name, q) in jobs {
-        let outcome = download_one(app, name, q, dl).unwrap_or_else(|e| {
-            eprintln!("  ✗ {name}: {e:#}");
-            Outcome::Failed
-        });
-        summary.entry(outcome).or_default().push(name.clone());
-    }
-    println!("\nTổng kết:");
-    let mut all_ok = true;
-    for (o, files) in &summary {
-        all_ok &= o.ok();
-        println!(
-            "  {:<40} {:>3}: {}",
-            o.label(),
-            files.len(),
-            files.join(", ")
-        );
-    }
-    Ok(all_ok)
-}
-
-fn download_one(app: &App, name: &str, q: &Query, dl: &DlOpts) -> Result<Outcome> {
-    let arch = q.arch.unwrap_or(Arch::host());
-    println!("▶ {name} [{}]", arch.name());
-    let Some(index) = app.winbindex().load(name, arch)? else {
-        println!("  - Winbindex không có dữ liệu cho file này");
-        return Ok(Outcome::NotInWinbindex);
+    let list = match &a.list {
+        Some(l) => Some(l.clone()),
+        None if names.is_empty() => Some(find_default_list().with_context(|| {
+            format!("không tìm thấy {DEFAULT_LIST} (đặt cạnh file chạy hoặc dùng --list <file>)")
+        })?),
+        None => None,
     };
-    let selected = winbindex::select(&index, q);
-    if selected.is_empty() {
-        println!("  - không có bản nào khớp điều kiện (thử `winbin-dl list {name}`)");
-        return Ok(Outcome::NoMatchingVersion);
+    if let Some(l) = &list {
+        let from_file = read_name_list(l)?;
+        println!("Danh sách: {} ({} file)", l.display(), from_file.len());
+        names.extend(from_file);
+    }
+    let names = dedup_names(names);
+    if names.is_empty() {
+        bail!("danh sách file trống");
     }
 
-    let mut worst = Outcome::Downloaded;
-    let mut used_dirs: HashSet<PathBuf> = HashSet::new();
-    let flat = dl.flat && selected.len() == 1;
-    if dl.flat && !flat {
-        println!(
-            "  ! có {} bản khớp, không dùng được --flat cho file này",
-            selected.len()
-        );
-    }
-
-    for s in &selected {
-        let e = s.entry;
-        println!(
-            "  • {} {} — {}{}",
-            e.arch_name(),
-            e.file_version().unwrap_or("?"),
-            release_label(s),
-            if s.fallback {
-                " [file không đổi ở build yêu cầu → dùng bản gần nhất trước đó]"
-            } else {
-                ""
-            }
-        );
-        let ids = e.download_ids();
-        if ids.is_empty() {
-            println!("    - không ghép được URL (Winbindex thiếu TimeDateStamp/SizeOfImage)");
-            worst = worst.max(Outcome::NoDownloadInfo);
-            continue;
-        }
-
-        let dest = if flat {
-            dl.out.join(&index.file_name)
-        } else {
-            let ver = e.file_version().unwrap_or(&e.sha256[..8]).to_string();
-            let mut dir = dl.out.join(e.arch_name()).join(&index.file_name).join(&ver);
-            if !used_dirs.insert(dir.clone()) {
-                dir = dl
-                    .out
-                    .join(e.arch_name())
-                    .join(&index.file_name)
-                    .join(format!("{ver}_{}", &e.sha256[..8]));
-            }
-            dir.join(&index.file_name)
-        };
-
-        if dl.dry_run {
-            for (ts, vs) in &ids {
-                println!(
-                    "    {}",
-                    msdl::binary_url(&app.global.symbol_server, &index.file_name, *ts, *vs)
-                );
-            }
-            worst = worst.max(Outcome::DryRun);
-            continue;
-        }
-
-        if !dl.force
-            && let Ok(existing) = fs::read(&dest)
-            && msdl::sha256_hex(&existing) == e.sha256
-        {
-            println!("    = đã có: {}", dest.display());
-            worst = worst.max(Outcome::AlreadyPresent);
-            continue;
-        }
-
-        if !e.has_exact_id() {
-            println!(
-                "    (Winbindex chỉ có dữ liệu một phần: thử {} URL ứng viên)",
-                ids.len()
-            );
-        }
-        match msdl::fetch_binary(
-            &app.http,
-            &app.global.symbol_server,
-            &index.file_name,
-            &ids,
-            Some(&e.sha256),
-        )? {
-            Some(f) => {
-                msdl::write_file(&dest, &f.data)?;
-                println!(
-                    "    ✓ {} ({} byte, SHA-256 khớp)\n      ← {}",
-                    dest.display(),
-                    f.data.len(),
-                    f.url
-                );
-                if dl.pdb {
-                    download_pdb_for(app, &f.data, dest.parent().unwrap_or(&dl.out));
-                }
-            }
-            None => {
-                println!("    - msdl.microsoft.com không có file này (404)");
-                worst = worst.max(Outcome::NotOnServer);
-            }
-        }
-    }
-    Ok(worst)
-}
-
-fn download_pdb_for(app: &App, pe_bytes: &[u8], dir: &Path) {
-    let res = (|| -> Result<()> {
-        let info = pe::parse(pe_bytes)?;
-        let Some(pdb) = info.pdb else {
-            println!("      (file không có thông tin PDB)");
-            return Ok(());
-        };
-        let url = msdl::pdb_url(&app.global.symbol_server, &pdb.name, &pdb.guid, pdb.age);
-        match app.http.get(&url)? {
-            Some(data) => {
-                let dest = dir.join(&pdb.name);
-                msdl::write_file(&dest, &data)?;
-                println!("      ✓ PDB: {} ← {url}", dest.display());
-            }
-            None => println!("      - không có PDB trên server: {url}"),
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        println!("      ✗ PDB: {e:#}");
-    }
+    let r = resolve(&a.sel)?;
+    let jobs: Vec<Job> = names
+        .into_iter()
+        .map(|name| Job {
+            name,
+            archs: r.archs.clone(),
+        })
+        .collect();
+    let plan = Plan {
+        query: r.query,
+        target: r.target,
+        save: a.dl.save_opts(),
+    };
+    println!(
+        "Kiến trúc: {}   Lưu vào: {}",
+        r.archs
+            .iter()
+            .map(|a| a.name())
+            .collect::<Vec<_>>()
+            .join(", "),
+        plan.save.out.display()
+    );
+    download::run(app, &plan, jobs, a.dl.jobs)
 }
 
 // ─────────────────────────── missing ───────────────────────────
-
-fn default_system_dirs(arch: Option<Arch>) -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return vec![];
-    }
-    let root = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
-    let wow = root.join("SysWOW64");
-    let mut dirs = Vec::new();
-    // DLL 32-bit trên Windows 64-bit nằm ở SysWOW64.
-    if arch == Some(Arch::X86) && wow.is_dir() {
-        dirs.push(wow);
-    } else {
-        dirs.push(root.join("System32"));
-    }
-    dirs.push(root.join("System32").join("drivers"));
-    dirs.push(root);
-    dirs
-}
-
-fn list_dir_lower(dir: &Path, into: &mut HashMap<String, PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                into.entry(ent.file_name().to_string_lossy().to_ascii_lowercase())
-                    .or_insert(p);
-            }
-        }
-    }
-}
 
 fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
     // Đọc file gốc trước để biết kiến trúc.
@@ -598,7 +594,17 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
         let info = pe::parse(&bytes).with_context(|| f.display().to_string())?;
         roots.push((f.clone(), info));
     }
-    let main_arch = roots.first().and_then(|(_, i)| i.arch());
+    let main_arch = roots
+        .first()
+        .and_then(|(_, i)| i.arch())
+        .unwrap_or(Arch::host());
+
+    // Máy đích: chỉ cần khi tìm trong thư mục hệ thống hoặc khi tải.
+    let resolved = if a.download || (a.search_dirs.is_empty() && cfg!(windows)) {
+        Some(resolve(&a.sel)?)
+    } else {
+        None
+    };
 
     let mut dirs: Vec<PathBuf> = a.search_dirs.clone();
     for (f, _) in &roots {
@@ -610,8 +616,10 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
             });
         }
     }
-    if a.search_dirs.is_empty() {
-        dirs.extend(default_system_dirs(main_arch));
+    if a.search_dirs.is_empty()
+        && let Some(t) = resolved.as_ref().and_then(|r| r.target.as_ref())
+    {
+        dirs.extend(t.search_dirs(main_arch));
     }
     let mut known: HashMap<String, PathBuf> = HashMap::new();
     for d in &dirs {
@@ -683,23 +691,40 @@ fn cmd_missing(app: &App, a: MissingArgs) -> Result<bool> {
         println!("Đã ghi danh sách vào {}", w.display());
     }
 
-    if !a.download {
-        println!("\nGợi ý: thêm --download --build <build|auto> để tải các file này.");
+    let Some(r) = resolved.filter(|_| a.download) else {
+        println!("\nGợi ý: thêm --download để tải các file này đúng phiên bản Windows đang chạy.");
         return Ok(false);
-    }
-    if a.sel.build.is_none() && a.sel.windows_version.is_none() && !a.sel.all {
-        bail!("cần --build <số build|auto> hoặc --winver <phiên bản> khi dùng --download");
-    }
-    let base_q = make_query(&a.sel, None)?;
-    let jobs: Vec<(String, Query)> = missing
+    };
+    // Mỗi DLL tải theo kiến trúc của file cần nó (DLL 32-bit cho chương trình 32-bit).
+    let jobs: Vec<Job> = missing
         .into_iter()
-        .map(|(dll, (_, arch))| {
-            let mut q = base_q.clone();
-            q.arch = a.sel.arch.or(arch).or(Some(Arch::host()));
-            (dll, q)
+        .map(|(dll, (_, arch))| Job {
+            name: dll,
+            archs: if a.sel.arch.is_empty() {
+                vec![arch.unwrap_or(r.archs[0])]
+            } else {
+                a.sel.arch.clone()
+            },
         })
         .collect();
-    run_downloads(app, &jobs, &a.dl)
+    let plan = Plan {
+        query: r.query,
+        target: r.target,
+        save: a.dl.save_opts(),
+    };
+    download::run(app, &plan, jobs, a.dl.jobs)
+}
+
+fn list_dir_lower(dir: &Path, into: &mut HashMap<String, PathBuf>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                into.entry(ent.file_name().to_string_lossy().to_ascii_lowercase())
+                    .or_insert(p);
+            }
+        }
+    }
 }
 
 enum PeInfoRef {
@@ -824,7 +849,9 @@ fn cmd_pe(app: &App, a: PeArgs) -> Result<bool> {
             }
         }
         if a.download_pdb {
-            download_pdb_for(app, &bytes, &dir);
+            let mut log = String::new();
+            download::download_pdb_for(app, &bytes, &dir, &mut log);
+            print!("{log}");
         }
         println!();
     }

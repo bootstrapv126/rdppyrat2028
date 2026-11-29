@@ -106,6 +106,33 @@ pub fn base_build_of(windows_version: &str) -> Option<u32> {
     })
 }
 
+/// Ngược lại với [`base_build_of`]: build → khóa phiên bản Winbindex.
+pub fn windows_version_of(major: u32) -> Option<&'static str> {
+    Some(match major {
+        10240 => "1507",
+        10586 => "1511",
+        14393 => "1607",
+        15063 => "1703",
+        16299 => "1709",
+        17134 => "1803",
+        17763 => "1809",
+        18362 => "1903",
+        18363 => "1909",
+        19041 => "2004",
+        19042 => "20H2",
+        19043 => "21H1",
+        19044 => "21H2",
+        19045 => "22H2",
+        22000 => "11-21H2",
+        22621 => "11-22H2",
+        22631 => "11-23H2",
+        26100 => "11-24H2",
+        26200 => "11-25H2",
+        28000 => "11-26H1",
+        _ => return None,
+    })
+}
+
 /// Chuẩn hóa tên phiên bản người dùng nhập về đúng khóa Winbindex.
 /// `22H2`, `win10-22h2`, `Windows 10 22H2` → `22h2`; `11 24H2`, `win11-24h2` → `11-24h2`.
 pub fn normalize_windows_version(s: &str) -> String {
@@ -122,13 +149,9 @@ pub fn normalize_windows_version(s: &str) -> String {
     v
 }
 
-/// Lấy build của chính máy Windows đang chạy (dùng lệnh `ver`).
-pub fn detect_local_build() -> Result<Build> {
-    if !cfg!(windows) {
-        bail!(
-            "--build auto chỉ dùng được trên Windows; hãy chỉ định build, vd. --build 19045.3803"
-        );
-    }
+/// Lấy build của máy Windows đang chạy bằng lệnh `ver` (dự phòng khi không đọc được registry).
+#[cfg(windows)]
+pub fn detect_local_build_ver() -> Result<Build> {
     let out = std::process::Command::new("cmd")
         .args(["/C", "ver"])
         .output()
@@ -139,6 +162,7 @@ pub fn detect_local_build() -> Result<Build> {
 }
 
 /// Phân tích chuỗi như `Microsoft Windows [Version 10.0.19045.3803]`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_ver_output(text: &str) -> Option<Build> {
     let start = text.find('[')?;
     let end = text[start..].find(']')? + start;

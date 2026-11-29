@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -151,17 +152,22 @@ pub fn write_file(path: &Path, data: &[u8]) -> Result<()> {
         fs::create_dir_all(dir)
             .with_context(|| format!("không tạo được thư mục {}", dir.display()))?;
     }
-    let tmp = path.with_extension(match path.extension() {
-        Some(e) => format!("{}.part", e.to_string_lossy()),
-        None => "part".into(),
-    });
+    // Tên tạm duy nhất để nhiều luồng ghi song song không giẫm lên nhau.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.{n}.part", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
     {
         let mut f =
             fs::File::create(&tmp).with_context(|| format!("không ghi được {}", tmp.display()))?;
         f.write_all(data)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("không đổi tên thành {}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("không đổi tên thành {}", path.display()));
+    }
     Ok(())
 }
 
