@@ -1,0 +1,25 @@
+[package]
+name = "winbin-dl"
+version = "0.1.0"
+edition = "2024"
+description = "Tải các file hệ thống Windows (DLL/SYS/EXE) theo đúng build từ Microsoft Symbol Server, dùng dữ liệu Winbindex"
+license = "MIT"
+
+[[bin]]
+name = "winbin-dl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "endian_fd"] }
+hex = "0.4.3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+
+[profile.release]
+lto = true
+strip = true
