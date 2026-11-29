@@ -184,6 +184,62 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `--winbindex-first` | Dùng Winbindex (đối chiếu SHA-256) trước khi tải theo PE header |
 | `--pdb`, `--dry-run`, `--force`, `--flat`, `-o <dir>` | PDB, chỉ in URL, ghi đè, lưu phẳng, thư mục lưu |
 
+## RDP Wrapper: sinh rdpwrap.ini và cài đặt
+
+Sau khi tải `termsrv.dll`, công cụ có thể chạy phần việc của
+[RDPWrapOffsetFinder](https://github.com/llccd/RDPWrapOffsetFinder) (đã port sang Rust) để sinh
+`rdpwrap.ini` cho [RDP Wrapper](https://github.com/stascorp/rdpwrap).
+
+Cơ chế (giống bản gốc, bản dùng symbol): đọc FileVersion + kiến trúc của `termsrv.dll`, **tải PDB**
+tương ứng từ msdl, tra các symbol public (`CSLQuery::Initialize`, `CSLQuery::bServerSku`,
+`CDefPolicy::Query`, `CEnforcementCore::GetInstanceOfTSLicense`,
+`CSessionArbitrationHelper::IsSingleSessionPerUserEnabled`…) để lấy RVA, và **dịch ngược**
+(iced-x86) vài hàm để tính offset vá (LocalOnlyPatch, DefPolicyPatch, SingleUserPatch). Kết quả là
+section `[<version>]` và `[<version>-SLInit]`.
+
+```bat
+:: Tải đúng bản của Windows đang chạy rồi sinh luôn rdpwrap.ini (tải kèm PDB)
+winbin-dl download termsrv.dll --rdpwrap-ini
+
+:: Sinh ini từ termsrv.dll có sẵn (tự tải PDB theo GUID; hoặc chỉ định --pdb)
+winbin-dl rdpwrap C:\Windows\System32	ermsrv.dll -o rdpwrap.ini
+```
+
+`rdpwrap.ini` ghi theo kiểu gộp: section trùng version sẽ được thay mới, các version khác giữ nguyên,
+nên gộp được nhiều bản vào một file. x64 được port đầy đủ; x86 là thử nghiệm; ARM64 chỉ sinh phần
+`[version-SLInit]` (ba patch dịch ngược chưa hỗ trợ ARM64).
+
+> Phần offset finder cần PDB đúng của chính bản `termsrv.dll` đó và **nên được đối chiếu với
+> RDPWrapOffsetFinder gốc trên máy Windows thật** trước khi dùng.
+
+## Chép file tới đúng vị trí trên hệ thống (lệnh `install`)
+
+```bat
+:: Chép rdpwrap.ini vào thư mục RDP Wrapper (mặc định %ProgramFiles%\RDP Wrapper)
+winbin-dl install --ini downloads\rdpwrap.ini --restart
+
+:: Chép các file đã tải vào System32/SysWOW64/drivers (sao lưu bản cũ trước)
+winbin-dl install --system --from downloads --dry-run
+winbin-dl install --system --from downloads
+```
+
+Lệnh `install`:
+
+- **Cần quyền Administrator** (tự kiểm tra bằng cách thử ghi vào System32).
+- **Luôn sao lưu** file cũ thành `<tên>.bak-<thời gian>` trước khi ghi đè.
+- `--ini` chép `rdpwrap.ini` vào thư mục RDP Wrapper — đây là "đúng vị trí" của nó; RDP Wrapper
+  **không** thay file hệ thống.
+- `--system` chép các file đã tải (theo bố cục `System32\…`, `SysWOW64\…` mà `download` tạo ra) vào
+  thư mục hệ thống tương ứng. Dùng để **khôi phục file gốc của Microsoft** (vd. file bị hỏng/bị sửa).
+- `--restart` dừng rồi khởi động lại dịch vụ Remote Desktop (`TermService`).
+
+> **Về quyền ghi đè cao nhất:** file hệ thống lõi trong System32 do **TrustedInstaller** sở hữu.
+> `install` ghi đè được những file mà Administrator có quyền ghi; với file được TrustedInstaller bảo
+> vệ, nó **báo lỗi rõ ràng và dừng ở file đó chứ không tự chiếm quyền sở hữu hay tắt bảo vệ của
+> Windows** — làm vậy dễ gây hỏng hệ điều hành và cũng không cần cho RDP Wrapper. Nếu thật sự cần
+> thay một file gốc, hãy tự chiếm quyền thủ công (`takeown`/`icacls`) rồi chép từ thư mục tải về.
+> Hãy thử `--dry-run` trước, và chỉ làm trên máy của chính bạn.
+
 ## Giới hạn
 
 - Chỉ tải được file **PE** (exe, dll, sys, ocx, cpl, efi…) mà Microsoft đã đưa lên Symbol Server.
@@ -210,5 +266,7 @@ Mã thoát: `0` tất cả thành công, `1` có file không tải được / c�
 | `src/os.rs` | Đọc phiên bản Windows đang chạy từ registry (build, UBR, DisplayVersion, kiến trúc) |
 | `src/list.rs` | Đọc update.txt (tiêu đề nhóm, chú thích, ký tự ẩn, đường dẫn System32\\drivers, UTF-16) |
 | `src/winsxs.rs` | Đọc manifest WinSxS để biết bản thành phần nào đang được cài |
+| `src/rdpwrap.rs` | Port RDPWrapOffsetFinder: đọc PDB (symbol RVA) + dịch ngược (iced-x86) → rdpwrap.ini |
+| `src/install.rs` | Chép file tới hệ thống: sao lưu, cần Admin, không ép ghi đè file được bảo vệ |
 | `src/download.rs` | Pool luồng tải song song, chọn bản theo máy đích, chép từ WinSxS, report.csv |
 | `src/main.rs` | Giao diện dòng lệnh (`download` mặc định, `os`, `list`, `missing`, `pe`, `url`) |

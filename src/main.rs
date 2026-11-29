@@ -6,10 +6,12 @@
 
 mod build;
 mod download;
+mod install;
 mod list;
 mod msdl;
 mod os;
 mod pe;
+mod rdpwrap;
 mod winbindex;
 mod winsxs;
 
@@ -88,6 +90,10 @@ enum Cmd {
     Pe(PeArgs),
     /// Ghép URL msdl từ tên file + TimeDateStamp + SizeOfImage
     Url(UrlArgs),
+    /// Sinh rdpwrap.ini từ termsrv.dll (+ PDB) — port của RDPWrapOffsetFinder
+    Rdpwrap(RdpwrapArgs),
+    /// Chép file đã tải tới đúng vị trí trên hệ thống (sao lưu trước, cần quyền Admin)
+    Install(InstallArgs),
 }
 
 #[derive(Args, Clone, Default)]
@@ -169,6 +175,9 @@ struct DlOpts {
     /// Dùng Winbindex trước (đối chiếu SHA-256) thay vì tải theo PE header của file trên máy
     #[arg(long)]
     winbindex_first: bool,
+    /// Sau khi tải xong, nếu có termsrv.dll thì sinh rdpwrap.ini (tải kèm PDB, chạy offset finder)
+    #[arg(long)]
+    rdpwrap_ini: bool,
 }
 
 impl DlOpts {
@@ -255,6 +264,43 @@ struct UrlArgs {
     size_of_image: String,
 }
 
+#[derive(Args)]
+struct RdpwrapArgs {
+    /// Đường dẫn termsrv.dll (mặc định %SystemRoot%\System32\termsrv.dll trên Windows)
+    termsrv: Option<PathBuf>,
+    /// Đường dẫn PDB; nếu bỏ trống sẽ tải từ msdl theo GUID trong termsrv.dll
+    #[arg(long)]
+    pdb: Option<PathBuf>,
+    /// File ini để ghi (mặc định in ra màn hình)
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct InstallArgs {
+    /// Chép rdpwrap.ini này vào thư mục RDP Wrapper
+    #[arg(long)]
+    ini: Option<PathBuf>,
+    /// Thư mục cài RDP Wrapper (mặc định %ProgramFiles%\RDP Wrapper)
+    #[arg(long)]
+    rdpwrap_dir: Option<PathBuf>,
+    /// Chép các file hệ thống đã tải (từ thư mục --from) vào System32/SysWOW64/drivers
+    #[arg(long)]
+    system: bool,
+    /// Thư mục chứa file đã tải (bố cục System32/… như lệnh download tạo ra)
+    #[arg(long, default_value = "downloads")]
+    from: PathBuf,
+    /// Thư mục Windows đích (mặc định %SystemRoot%)
+    #[arg(long)]
+    system_root: Option<PathBuf>,
+    /// Khởi động lại dịch vụ Remote Desktop sau khi chép
+    #[arg(long)]
+    restart: bool,
+    /// Chỉ xem sẽ chép gì, không ghi
+    #[arg(long)]
+    dry_run: bool,
+}
+
 pub struct App {
     pub http: Http,
     pub global: GlobalOpts,
@@ -289,6 +335,8 @@ fn main() -> ExitCode {
             Cmd::Missing(a) => cmd_missing(&app, a),
             Cmd::Pe(a) => cmd_pe(&app, a),
             Cmd::Url(a) => cmd_url(a),
+            Cmd::Rdpwrap(a) => cmd_rdpwrap(&app, a),
+            Cmd::Install(a) => cmd_install(a),
         }
     })();
     match result {
@@ -594,7 +642,14 @@ fn cmd_download(app: &App, a: DownloadArgs) -> Result<bool> {
         a.dl.out.display()
     );
     let plan = make_plan(r, &a.dl, &jobs);
-    download::run(app, &plan, jobs, a.dl.jobs)
+    let ok = download::run(app, &plan, jobs, a.dl.jobs)?;
+    if a.dl.rdpwrap_ini && !a.dl.dry_run {
+        println!("\n--- Sinh rdpwrap.ini (RDPWrapOffsetFinder) ---");
+        if let Err(e) = post_download_rdpwrap(app, &a.dl.out) {
+            eprintln!("  ✗ sinh rdpwrap.ini: {e:#}");
+        }
+    }
+    Ok(ok)
 }
 
 // ─────────────────────────── missing ───────────────────────────
@@ -887,4 +942,269 @@ fn cmd_url(a: UrlArgs) -> Result<bool> {
         msdl::binary_url(msdl::DEFAULT_SYMBOL_SERVER, &a.name, ts, size)
     );
     Ok(true)
+}
+
+// ─────────────────────────── rdpwrap (offset finder) ───────────────────────────
+
+/// Lấy PDB cho một file PE: dùng --pdb nếu có, nếu không tải từ msdl theo GUID.
+fn obtain_pdb(
+    app: &App,
+    pe_bytes: &[u8],
+    explicit: Option<&Path>,
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let info = pe::parse(pe_bytes)?;
+    let pdb = info.pdb.context(
+        "termsrv.dll không có thông tin PDB; hãy chỉ định --pdb hoặc dùng bản termsrv.dll khác",
+    )?;
+    let url = msdl::pdb_url(&app.global.symbol_server, &pdb.name, &pdb.guid, pdb.age);
+    println!("Tải PDB: {url}");
+    let data = app
+        .http
+        .get(&url)?
+        .with_context(|| format!("msdl không có PDB này (404): {url}"))?;
+    let dest = out_dir.join(&pdb.name);
+    msdl::write_file(&dest, &data)?;
+    Ok(dest)
+}
+
+fn cmd_rdpwrap(app: &App, a: RdpwrapArgs) -> Result<bool> {
+    let termsrv = a.termsrv.clone().unwrap_or_else(|| {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        PathBuf::from(root).join("System32").join("termsrv.dll")
+    });
+    let bytes =
+        fs::read(&termsrv).with_context(|| format!("không đọc được {}", termsrv.display()))?;
+    let cache = app.global.cache_dir.join("pdb");
+    let pdb = obtain_pdb(app, &bytes, a.pdb.as_deref(), &cache)?;
+
+    let res = rdpwrap::generate(&bytes, &pdb)?;
+    println!(
+        "termsrv.dll {} [{}] — sinh {} dòng ini",
+        res.version,
+        res.arch,
+        res.ini.lines().count()
+    );
+    for w in &res.warnings {
+        eprintln!("  ! {w}");
+    }
+    match &a.out {
+        Some(p) => {
+            merge_ini(p, &res.ini)?;
+            println!("Đã ghi vào {}", p.display());
+        }
+        None => {
+            println!("\n{}", res.ini);
+        }
+    }
+    Ok(res.warnings.is_empty())
+}
+
+/// Chèn/cập nhật ini: bỏ các section trùng tên rồi nối thêm phần mới.
+fn merge_ini(path: &Path, add: &str) -> Result<()> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let new_sections: Vec<&str> = add
+        .lines()
+        .filter(|l| l.starts_with('[') && l.ends_with(']'))
+        .collect();
+    let mut out = String::new();
+    let mut skip = false;
+    for line in existing.lines() {
+        if line.starts_with('[') && line.ends_with(']') {
+            skip = new_sections.contains(&line);
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(add.trim_end());
+    out.push('\n');
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).ok();
+    }
+    fs::write(path, out).with_context(|| format!("không ghi được {}", path.display()))?;
+    Ok(())
+}
+
+/// Sau khi tải: nếu có termsrv.dll trong thư mục ra, sinh rdpwrap.ini.
+fn post_download_rdpwrap(app: &App, out: &Path) -> Result<()> {
+    // Tìm các termsrv.dll đã tải (có thể nhiều kiến trúc).
+    let mut found = Vec::new();
+    find_files(out, "termsrv.dll", &mut found);
+    if found.is_empty() {
+        println!("  (không thấy termsrv.dll trong thư mục tải → bỏ qua sinh rdpwrap.ini)");
+        return Ok(());
+    }
+    let ini_path = out.join("rdpwrap.ini");
+    let cache = app.global.cache_dir.join("pdb");
+    for termsrv in found {
+        let bytes = fs::read(&termsrv)?;
+        match (|| -> Result<()> {
+            let pdb = obtain_pdb(app, &bytes, None, &cache)?;
+            let res = rdpwrap::generate(&bytes, &pdb)?;
+            for w in &res.warnings {
+                eprintln!("  ! [{}] {w}", res.arch);
+            }
+            merge_ini(&ini_path, &res.ini)?;
+            println!(
+                "  ✓ rdpwrap.ini: thêm [{}] [{}] từ {}",
+                res.version,
+                res.arch,
+                termsrv.display()
+            );
+            Ok(())
+        })() {
+            Ok(()) => {}
+            Err(e) => eprintln!("  ✗ rdpwrap.ini từ {}: {e:#}", termsrv.display()),
+        }
+    }
+    println!("rdpwrap.ini: {}", ini_path.display());
+    Ok(())
+}
+
+fn find_files(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            find_files(&p, name, out);
+        } else if p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        {
+            out.push(p);
+        }
+    }
+}
+
+// ─────────────────────────── install ───────────────────────────
+
+fn report_copy(r: install::Copied) -> bool {
+    match r {
+        install::Copied::Ok { dest, backup } => {
+            match backup {
+                Some(b) => println!(
+                    "  ✓ {} (đã sao lưu bản cũ: {})",
+                    dest.display(),
+                    b.display()
+                ),
+                None => println!("  ✓ {}", dest.display()),
+            }
+            true
+        }
+        install::Copied::Unchanged(d) => {
+            println!("  = {} (giống hệt, bỏ qua)", d.display());
+            true
+        }
+        install::Copied::Blocked { dest, reason } => {
+            println!("  ✗ {} — {reason}", dest.display());
+            false
+        }
+    }
+}
+
+fn cmd_install(a: InstallArgs) -> Result<bool> {
+    let mut all_ok = true;
+    let needs_write = a.ini.is_some() || a.system;
+    if needs_write && !a.dry_run {
+        install::check_admin()?;
+    }
+
+    // 1) rdpwrap.ini → thư mục RDP Wrapper.
+    if let Some(ini) = &a.ini {
+        let dir = a
+            .rdpwrap_dir
+            .clone()
+            .unwrap_or_else(install::default_rdpwrap_dir);
+        let dest = dir.join("rdpwrap.ini");
+        println!("Chép rdpwrap.ini → {}", dest.display());
+        all_ok &= report_copy(install::copy_with_backup(ini, &dest, a.dry_run)?);
+    }
+
+    // 2) File hệ thống đã tải → System32/SysWOW64/drivers.
+    if a.system {
+        let root = a.system_root.clone().unwrap_or_else(|| {
+            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+        });
+        println!(
+            "\nChép file hệ thống từ {} vào {} (sao lưu trước; không ép ghi đè file được bảo vệ):",
+            a.from.display(),
+            root.display()
+        );
+        let mut files = Vec::new();
+        // Chép theo bố cục System32/… hoặc SysWOW64/… mà lệnh download đã tạo.
+        for sub in ["System32", "SysWOW64"] {
+            let base = a.from.join(sub);
+            if base.is_dir() {
+                collect_rel(&base, &base, &mut files);
+                for rel in files.drain(..) {
+                    let src = base.join(&rel);
+                    let dest = root.join(sub).join(&rel);
+                    all_ok &= report_copy(install::copy_with_backup(&src, &dest, a.dry_run)?);
+                }
+            }
+        }
+        if !a.from.join("System32").is_dir() && !a.from.join("SysWOW64").is_dir() {
+            println!(
+                "  ! {} không có thư mục System32/SysWOW64 (hãy dùng thư mục mà `download` đã tạo)",
+                a.from.display()
+            );
+            all_ok = false;
+        }
+    }
+
+    if a.restart && !a.dry_run {
+        println!("\nKhởi động lại dịch vụ Remote Desktop…");
+        install::restart_termservice()?;
+    }
+    Ok(all_ok)
+}
+
+/// Thu thập đường dẫn file tương đối dưới `base`.
+fn collect_rel(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_rel(base, &p, out);
+        } else if p.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            !n.contains(".bak-") && !n.ends_with("report.csv")
+        }) && let Ok(rel) = p.strip_prefix(base)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_ini_replaces_sections() {
+        let dir = std::env::temp_dir().join(format!("winbin-ini-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rdpwrap.ini");
+        fs::write(&p, "[10.0.19041.1]\nold=1\n\n[other]\nx=2\n").unwrap();
+        let add =
+            "[10.0.19041.1]\nSLInitHook.x64=1\n\n[10.0.19041.1-SLInit]\nbInitialized.x64=ABC\n";
+        merge_ini(&p, add).unwrap();
+        let out = fs::read_to_string(&p).unwrap();
+        // section [other] giữ nguyên, [10.0.19041.1] bị thay, không còn old=1
+        assert!(out.contains("[other]"));
+        assert!(out.contains("x=2"));
+        assert!(!out.contains("old=1"));
+        assert_eq!(out.matches("[10.0.19041.1]").count(), 1);
+        assert!(out.contains("[10.0.19041.1-SLInit]"));
+        assert!(out.contains("bInitialized.x64=ABC"));
+        fs::remove_dir_all(&dir).ok();
+    }
 }
